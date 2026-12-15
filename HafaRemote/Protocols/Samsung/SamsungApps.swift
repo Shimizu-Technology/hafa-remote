@@ -67,6 +67,7 @@ enum SamsungAppCodec {
 actor SamsungAppListQuery {
     typealias StartWrite = @Sendable () throws -> Void
     typealias Send = @Sendable (@escaping StartWrite) async throws -> Void
+    private let clock: any RemoteSessionClock
     private var continuation: CheckedContinuation<[TVAppShortcut], Error>?
     private var requestID: UUID?
     private var timeoutTask: Task<Void, Never>?
@@ -74,6 +75,10 @@ actor SamsungAppListQuery {
     private var writeState: OSAllocatedUnfairLock<WriteState>?
     private var acceptsQueries = true
     private var successfulCatalog: [TVAppShortcut]?
+
+    init(clock: any RemoteSessionClock = ContinuousRemoteSessionClock()) {
+        self.clock = clock
+    }
 
     // Cancellation and the socket write claim must agree on whether a reply can still arrive.
     private enum WriteState: Sendable {
@@ -121,9 +126,9 @@ actor SamsungAppListQuery {
     }
     private func startResponseDeadline(id: UUID, timeout: Duration) {
         guard requestID == id else { return }
-        timeoutTask = Task { [weak self] in
+        timeoutTask = Task { [weak self, clock] in
             do {
-                try await Task.sleep(for: timeout)
+                try await clock.sleep(for: timeout)
                 await self?.finish(id: id, result: .failure(TVConvenienceError.timedOut))
             } catch {}
         }

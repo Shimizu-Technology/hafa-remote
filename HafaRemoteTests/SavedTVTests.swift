@@ -4,6 +4,7 @@ import Testing
 
 @testable import HafaRemote
 
+@Suite(DeterministicTestScope())
 struct SavedTVTests {
     @Test("Rejected remembered pairing requires explicit selected-TV management")
     func savedRepairCannotBecomeFreshPairingSilently() throws {
@@ -902,7 +903,7 @@ struct SavedTVTests {
 
     @MainActor
     @Test("A valid saved TV restores exactly once and exposes progress")
-    func restoresValidSavedTVExactlyOnce() async {
+    func restoresValidSavedTVExactlyOnce() async throws {
         let restoration = SavedTVRestorationCoordinator()
         let gate = RestorationConnectionGate()
         let savedTV = SavedTV(
@@ -919,12 +920,13 @@ struct SavedTVTests {
                 await gate.wait(at: target)
             }
         }
+        trackTestTask(task)
 
-        let target = await gate.nextTarget()
-        #expect(target?.address == (try? PrivateIPv4Address("192.168.10.20")))
-        #expect(target?.brand == .sony)
-        #expect(target?.reportedDeviceID == "synthetic-device-id")
-        #expect(target?.controlPort == 6466)
+        let target = try await gate.nextTarget()
+        #expect(target.address == (try? PrivateIPv4Address("192.168.10.20")))
+        #expect(target.brand == .sony)
+        #expect(target.reportedDeviceID == "synthetic-device-id")
+        #expect(target.controlPort == 6466)
         #expect(restoration.isRestoring)
 
         await gate.resume()
@@ -958,7 +960,7 @@ struct SavedTVTests {
 
     @MainActor
     @Test("Cancelling saved TV restoration clears progress")
-    func clearsProgressAfterCancellation() async {
+    func clearsProgressAfterCancellation() async throws {
         let restoration = SavedTVRestorationCoordinator()
         let gate = RestorationConnectionGate()
         let savedTV = SavedTV(
@@ -973,8 +975,9 @@ struct SavedTVTests {
                 await gate.waitUntilCancelled(at: target)
             }
         }
+        trackTestTask(task)
 
-        _ = await gate.nextTarget()
+        _ = try await gate.nextTarget()
         #expect(restoration.isRestoring)
         task.cancel()
         await task.value
@@ -1019,6 +1022,7 @@ struct SavedTVTests {
     @Test("Selecting another TV immediately changes identity and cancels the stale switch")
     func latestTVSelectionWins() async throws {
         let selection = SavedTVSelectionCoordinator()
+        defer { selection.invalidatePendingWork() }
         let gate = SelectionCancellationGate()
         let first = TVConnectionTarget(
             brand: .samsung,
@@ -1043,7 +1047,7 @@ struct SavedTVTests {
             connect: { connectedTargets.append($0) }
         )
         #expect(selection.selectedDeviceKey == "samsung:first")
-        await waitForSelectionState { await gate.didStart }
+        try await gate.changes.wait { await gate.didStart }
         #expect(await gate.didStart)
 
         selection.select(
@@ -1053,8 +1057,8 @@ struct SavedTVTests {
             connect: { connectedTargets.append($0) }
         )
 
-        await waitForSelectionState { await gate.didFinish }
-        await waitForSelectionState { connectedTargets == [second] && !selection.isSwitching }
+        try await gate.changes.wait { await gate.didFinish }
+        try await waitForObservedState { !selection.isSwitching }
         #expect(await gate.didFinish)
         #expect(connectedTargets == [second])
         #expect(selection.selectedDeviceKey == "sony:second")
@@ -1085,13 +1089,14 @@ struct SavedTVTests {
                 eligible = false
                 return moved.connectionTarget
             })
+        defer { recovery.cancel() }
         recovery.recover(
             stableDeviceKey: "vizio:synthetic-eligible-tv", cachedTarget: cached,
             canRecover: { eligible },
             connect: { _ in Issue.record("An ineligible recovery must never connect") }
         )
         if !afterResolution { eligible = false }
-        await waitForSelectionState { !recovery.isRecovering }
+        try await waitForObservedState { !recovery.isRecovering }
         #expect(resolverCalls == (afterResolution ? 1 : 0))
         recovery.recover(
             stableDeviceKey: "vizio:synthetic-eligible-tv", cachedTarget: cached,
@@ -1124,9 +1129,17 @@ struct SavedTVTests {
                 #expect(remembered == cached)
                 return moved.connectionTarget.expectingSavedIdentity(serial)
             })
+        defer { recovery.cancel() }
+        let (connections, didConnect) = AsyncStream<TVConnectionTarget>.makeStream()
+        defer { didConnect.finish() }
         var connected: [TVConnectionTarget] = []
-        recovery.recover(stableDeviceKey: "vizio:\(serial)", cachedTarget: cached) { connected.append($0) }
-        await waitForSelectionState { !recovery.isRecovering }
+        recovery.recover(stableDeviceKey: "vizio:\(serial)", cachedTarget: cached) {
+            connected.append($0)
+            didConnect.yield($0)
+        }
+        var events = connections.makeAsyncIterator()
+        try #require(await events.next() != nil)
+        try await waitForObservedState { !recovery.isRecovering }
         #expect(resolverCalls == 1)
         #expect(connected == [moved.connectionTarget.expectingSavedIdentity(serial)])
     }
@@ -1159,11 +1172,17 @@ struct SavedTVTests {
             discovery: TVDiscoveryStore(
                 backend: SavedTVRecoveryDiscoveryBackend(events: [.found(moved), .finished])
             ))
+        defer { recovery.cancel() }
+        let (connections, didConnect) = AsyncStream<TVConnectionTarget>.makeStream()
+        defer { didConnect.finish() }
         var connectedTargets: [TVConnectionTarget] = []
         recovery.recover(stableDeviceKey: "\(brand.rawValue):\(savedIdentity)", cachedTarget: cached) {
             connectedTargets.append($0)
+            didConnect.yield($0)
         }
-        await waitForSelectionState { !recovery.isRecovering }
+        var events = connections.makeAsyncIterator()
+        try #require(await events.next() != nil)
+        try await waitForObservedState { !recovery.isRecovering }
 
         #expect(connectedTargets == [moved.connectionTarget.expectingSavedIdentity(savedIdentity)])
         #expect(connectedTargets.first?.reportedDeviceID == alias)
@@ -1195,12 +1214,13 @@ struct SavedTVTests {
             discovery: TVDiscoveryStore(
                 backend: SavedTVRecoveryDiscoveryBackend(events: [.found(candidate), .finished])
             ))
+        defer { recovery.cancel() }
         var connections = 0
         recovery.recover(stableDeviceKey: "sony:synthetic-authenticated-identity", cachedTarget: cached) {
             _ in
             connections += 1
         }
-        await waitForSelectionState { !recovery.isRecovering }
+        try await waitForObservedState { !recovery.isRecovering }
         #expect(connections == 0)
     }
 
@@ -1222,16 +1242,20 @@ struct SavedTVTests {
             controlPort: 7_345
         )
         let backend = SavedTVRecoveryDiscoveryBackend(events: [.found(moved), .finished])
-        let recovery = SavedTVAddressRecoveryCoordinator(
-            discovery: TVDiscoveryStore(backend: backend, searchDuration: .milliseconds(50))
-        )
+        let discovery = TVDiscoveryStore(backend: backend, clock: ManualRemoteSessionClock())
+        let recovery = SavedTVAddressRecoveryCoordinator(discovery: discovery)
+        defer { recovery.cancel() }
+        let (connections, didConnect) = AsyncStream<TVConnectionTarget>.makeStream()
+        defer { didConnect.finish() }
         var connectedTargets: [TVConnectionTarget] = []
 
         recovery.recover(stableDeviceKey: "vizio:saved-vizio", cachedTarget: cached) {
             connectedTargets.append($0)
+            didConnect.yield($0)
         }
 
-        await waitForSelectionState { connectedTargets == [moved.connectionTarget] }
+        var events = connections.makeAsyncIterator()
+        try #require(await events.next() != nil)
         #expect(connectedTargets == [moved.connectionTarget])
         #expect(!recovery.isRecovering)
     }
@@ -1246,14 +1270,14 @@ struct SavedTVTests {
             controlPort: 8_002
         )
         let backend = PendingSavedTVRecoveryDiscoveryBackend()
-        let recovery = SavedTVAddressRecoveryCoordinator(
-            discovery: TVDiscoveryStore(backend: backend, searchDuration: .seconds(30))
-        )
+        let discovery = TVDiscoveryStore(backend: backend, clock: ManualRemoteSessionClock())
+        let recovery = SavedTVAddressRecoveryCoordinator(discovery: discovery)
+        defer { recovery.cancel() }
         var connectedTargets: [TVConnectionTarget] = []
         recovery.recover(stableDeviceKey: "samsung:saved-samsung", cachedTarget: cached) {
             connectedTargets.append($0)
         }
-        await backend.waitUntilStarted()
+        try await backend.started.wait { await backend.startCount == 1 }
 
         recovery.cancel()
         backend.emit(
@@ -1266,8 +1290,8 @@ struct SavedTVTests {
                 )
             )
         )
-        await Task.yield()
 
+        #expect(discovery.televisions.isEmpty)
         #expect(!recovery.isRecovering)
         #expect(backend.stopCount >= 1)
         #expect(connectedTargets.isEmpty)
@@ -1299,13 +1323,15 @@ private final class SavedTVRecoveryDiscoveryBackend: TVDiscoveryBackend {
 private final class PendingSavedTVRecoveryDiscoveryBackend: TVDiscoveryBackend {
     private var eventHandler: (@MainActor @Sendable (TVDiscoveryBackendEvent) -> Void)?
     private(set) var stopCount = 0
-    private var startCount = 0
+    let started = TestStateSignal()
+    private(set) var startCount = 0
 
     func start(
         eventHandler: @escaping @MainActor @Sendable (TVDiscoveryBackendEvent) -> Void
     ) {
         startCount += 1
         self.eventHandler = eventHandler
+        started.notify()
     }
 
     func stop() {
@@ -1315,55 +1341,20 @@ private final class PendingSavedTVRecoveryDiscoveryBackend: TVDiscoveryBackend {
     func emit(_ event: TVDiscoveryBackendEvent) {
         eventHandler?(event)
     }
-
-    func waitUntilStarted() async {
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .seconds(2))
-        while startCount == 0, clock.now < deadline {
-            await Task.yield()
-        }
-        #expect(startCount == 1)
-    }
 }
 
 private actor SelectionCancellationGate {
+    nonisolated let changes = TestStateSignal()
     private(set) var didStart = false
     private(set) var didFinish = false
-    private var continuation: CheckedContinuation<Void, Never>?
 
     func suspendUntilCancelled() async {
         didStart = true
-        await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                guard !Task.isCancelled else {
-                    didFinish = true
-                    continuation.resume()
-                    return
-                }
-                self.continuation = continuation
-            }
-        } onCancel: {
-            Task { await self.finish() }
-        }
-    }
-
-    private func finish() {
-        guard !didFinish else { return }
+        changes.notify()
+        await waitForTestCancellation()
         didFinish = true
-        continuation?.resume()
-        continuation = nil
+        changes.notify()
     }
-}
-
-@MainActor
-private func waitForSelectionState(_ condition: @escaping @MainActor () async -> Bool) async {
-    let clock = ContinuousClock()
-    let deadline = clock.now.advanced(by: .seconds(2))
-    while clock.now < deadline {
-        if await condition() { return }
-        await Task.yield()
-    }
-    Issue.record("Timed out waiting for the expected selection state")
 }
 
 private enum SyntheticSavedTVRemovalError: Error {
@@ -1374,7 +1365,7 @@ private actor RestorationConnectionGate {
     private var count = 0
     private let targets: AsyncStream<TVConnectionTarget>
     private let targetContinuation: AsyncStream<TVConnectionTarget>.Continuation
-    private var releaseContinuation: CheckedContinuation<Void, Never>?
+    private var releaseContinuation: ParkedTestContinuation<Void, Never>?
 
     init() {
         (targets, targetContinuation) = AsyncStream.makeStream()
@@ -1382,23 +1373,23 @@ private actor RestorationConnectionGate {
 
     var connectionCount: Int { count }
 
-    func nextTarget() async -> TVConnectionTarget? {
+    func nextTarget() async throws -> TVConnectionTarget {
         var iterator = targets.makeAsyncIterator()
-        return await iterator.next()
+        return try #require(await iterator.next())
     }
 
     func wait(at target: TVConnectionTarget) async {
         count += 1
-        targetContinuation.yield(target)
-        await withCheckedContinuation { continuation in
+        await withParkedTestContinuation { continuation in
             releaseContinuation = continuation
+            targetContinuation.yield(target)
         }
     }
 
     func waitUntilCancelled(at target: TVConnectionTarget) async {
         count += 1
         targetContinuation.yield(target)
-        try? await Task.sleep(for: .seconds(30))
+        await waitForTestCancellation()
     }
 
     func resume() {

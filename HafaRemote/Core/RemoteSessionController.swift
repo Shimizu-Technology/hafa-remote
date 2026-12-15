@@ -187,6 +187,7 @@ actor RemoteSessionController {
     private let commandSerializer = RemoteSessionCommandSerializer()
     private nonisolated let writeQueue: RemoteSessionWriteQueue
     private nonisolated let commandNow: @Sendable () -> ContinuousClock.Instant
+    private nonisolated let onWriteEnqueued: (@Sendable () -> Void)?
 
     nonisolated var writeScope: RemoteSessionWriteQueue.Scope? { writeQueue.scope }
     nonisolated var waitingWriteCount: Int { writeQueue.waitingCount }
@@ -252,12 +253,14 @@ actor RemoteSessionController {
         clock: any RemoteSessionClock = ContinuousRemoteSessionClock(),
         configuration: RemoteSessionConfiguration = .production,
         initialState: RemoteSessionState = .idle,
-        commandNow: @escaping @Sendable () -> ContinuousClock.Instant = { .now }
+        commandNow: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
+        onWriteEnqueued: (@Sendable () -> Void)? = nil
     ) {
         self.driver = driver
         self.clock = clock
         self.configuration = configuration
         self.commandNow = commandNow
+        self.onWriteEnqueued = onWriteEnqueued
         let initialGeneration = UUID()
         generation = initialGeneration
         let scope: RemoteSessionWriteQueue.Scope?
@@ -429,6 +432,7 @@ actor RemoteSessionController {
             let admission = writeQueue.append(
                 scope: scope, lifetime: lifetime, startedAt: startedAt, run: run, completion: completion)
         else { return nil }
+        onWriteEnqueued?()
         if admission.startDrain { Task { await drainWrites() } }
         return admission.entry
     }
@@ -1511,7 +1515,7 @@ actor RemoteSessionController {
                 let latestResponse = liveness.lastPeerResponse
                 if latestResponse.sequence != lastResponse.sequence {
                     lastResponse = latestResponse
-                    delay = interval - latestResponse.receivedAt.duration(to: .now)
+                    delay = interval - liveness.elapsed(since: latestResponse)
                     if delay > .zero { continue }
                 }
 

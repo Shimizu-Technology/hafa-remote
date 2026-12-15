@@ -1,0 +1,227 @@
+import Foundation
+import Observation
+import Testing
+
+/// Gives each test case its own watchdog and teardown, including parameterized cases.
+/// The watchdog does not have to join an operation that ignored cancellation.
+struct DeterministicTestScope: SuiteTrait, TestTrait, TestScoping {
+    var isRecursive: Bool { true }
+
+    func provideScope(
+        for test: Test, testCase: Test.Case?,
+        performing function: @Sendable () async throws -> Void
+    ) async throws {
+        guard testCase != nil else {
+            try await function()
+            return
+        }
+
+        let resources = DeterministicTestResources()
+        try await DeterministicTestResources.$current.withValue(resources) {
+            let result = await runTestPhase(for: .seconds(45), "waiting for a test event") {
+                try await function()
+            }
+            try await runTestPhase(for: .seconds(10), "disconnecting test fixtures") {
+                await resources.cleanUp()
+            }.get()
+            try result.get()
+        }
+    }
+}
+
+/// The losing task is cancelled without joining it. In particular, awaiting an
+/// owned Task's value doesn't itself respond to cancellation of the test body.
+private func runTestPhase(
+    for timeout: Duration, _ phase: String,
+    _ work: @escaping @Sendable () async throws -> Void
+) async -> Result<Void, Error> {
+    let (results, completion) = AsyncStream<Result<Void, Error>>.makeStream()
+    let body = Task {
+        do {
+            try await work()
+            completion.yield(.success(()))
+        } catch {
+            completion.yield(.failure(error))
+        }
+    }
+    let watchdog = Task {
+        do {
+            try await Task.sleep(for: timeout)
+            completion.yield(.failure(DeterministicTestTimeout(phase: phase, timeout: timeout)))
+        } catch {}
+    }
+    defer {
+        completion.finish()
+        watchdog.cancel()
+        body.cancel()
+    }
+    return await results.first { _ in true } ?? .failure(CancellationError())
+}
+
+private struct DeterministicTestTimeout: Error, CustomStringConvertible {
+    let phase: String
+    let timeout: Duration
+
+    var description: String { "Timed out after \(timeout) while \(phase)." }
+}
+
+final class DeterministicTestResources: @unchecked Sendable {
+    @TaskLocal static var current: DeterministicTestResources?
+    private let lock = NSLock()
+    private var cancellation: [@Sendable () -> Void] = []
+    private var disconnect: [@Sendable () async -> Void] = []
+    private var closed = false
+
+    static func onCancel(_ action: @escaping @Sendable () -> Void) {
+        guard let current else { return }
+        let runNow = current.lock.withLock {
+            if current.closed { return true }
+            current.cancellation.append(action)
+            return false
+        }
+        if runNow { action() }
+    }
+
+    static func onDisconnect(_ action: @escaping @Sendable () async -> Void) {
+        guard let current else { return }
+        let runNow = current.lock.withLock {
+            if current.closed { return true }
+            current.disconnect.append(action)
+            return false
+        }
+        if runNow { Task { await action() } }
+    }
+
+    func cleanUp() async {
+        let (cancellations, disconnects) = lock.withLock {
+            closed = true
+            let actions = (cancellation, disconnect)
+            cancellation.removeAll()
+            disconnect.removeAll()
+            return actions
+        }
+        for cancel in cancellations { cancel() }
+        for disconnect in disconnects { await disconnect() }
+    }
+}
+
+func trackTestTask<Value: Sendable, Failure: Error>(_ task: Task<Value, Failure>) {
+    DeterministicTestResources.onCancel { task.cancel() }
+}
+
+/// Broadcasts changes after the fixture has updated its state. Subscribe before
+/// the first read so that registration or cancellation cannot be missed.
+final class TestStateSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var subscribers: [UUID: AsyncStream<Void>.Continuation] = [:]
+
+    func notify() {
+        let listeners = lock.withLock { Array(subscribers.values) }
+        for listener in listeners { listener.yield() }
+    }
+
+    func wait(until condition: @Sendable () async -> Bool) async throws {
+        let (events, listener) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let id = UUID()
+        lock.withLock { subscribers[id] = listener }
+        defer {
+            listener.finish()
+            lock.withLock { _ = subscribers.removeValue(forKey: id) }
+        }
+
+        var iterator = events.makeAsyncIterator()
+        while !Task.isCancelled {
+            if await condition() { return }
+            guard await iterator.next() != nil else { break }
+        }
+        throw CancellationError()
+    }
+}
+
+@MainActor
+func waitForObservedState(_ condition: () -> Bool) async throws {
+    while !Task.isCancelled {
+        let (changes, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        defer { signal.finish() }
+        if withObservationTracking(condition, onChange: { signal.yield() }) { return }
+        var iterator = changes.makeAsyncIterator()
+        guard await iterator.next() != nil else { break }
+    }
+    throw CancellationError()
+}
+
+func waitForTestCancellation() async {
+    let (events, signal) = AsyncStream<Void>.makeStream()
+    defer { signal.finish() }
+    var iterator = events.makeAsyncIterator()
+    _ = await iterator.next()
+}
+
+/// Some fixtures deliberately model a transport that ignores caller
+/// cancellation. The test scope can still release the transport on failure.
+final class ParkedTestContinuation<Value: Sendable, Failure: Error>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Value, Failure>?
+
+    init(_ continuation: CheckedContinuation<Value, Failure>, onCleanup: Result<Value, Failure>) {
+        self.continuation = continuation
+        DeterministicTestResources.onCancel { self.resume(with: onCleanup) }
+    }
+
+    func resume(with result: Result<Value, Failure>) {
+        let pending = lock.withLock {
+            let pending = continuation
+            continuation = nil
+            return pending
+        }
+        pending?.resume(with: result)
+    }
+
+    func resume() where Value == Void { resume(with: .success(())) }
+    func resume(throwing error: Failure) { resume(with: .failure(error)) }
+}
+
+func withParkedTestContinuation(
+    isolation: isolated (any Actor)? = #isolation,
+    _ install: (ParkedTestContinuation<Void, Never>) -> Void
+) async {
+    await withCheckedContinuation(isolation: isolation) {
+        install(ParkedTestContinuation($0, onCleanup: .success(())))
+    }
+}
+
+func withParkedTestThrowingContinuation<Value: Sendable>(
+    isolation: isolated (any Actor)? = #isolation,
+    _ install: (ParkedTestContinuation<Value, Error>) -> Void
+) async throws -> Value {
+    try await withCheckedThrowingContinuation(isolation: isolation) {
+        install(ParkedTestContinuation($0, onCleanup: .failure(CancellationError())))
+    }
+}
+
+@Suite(DeterministicTestScope())
+private struct DeterministicTestScopeTests {
+    @Test("Cleanup cancels tasks and releases parked continuations before disconnecting")
+    func cleanupReleasesParkedTask() async throws {
+        let resources = try #require(DeterministicTestResources.current)
+        let (started, didStart) = AsyncStream<Void>.makeStream()
+        let task = Task {
+            try await withParkedTestThrowingContinuation { (_: ParkedTestContinuation<Void, Error>) in
+                didStart.yield()
+            }
+        }
+        trackTestTask(task)
+        var starts = started.makeAsyncIterator()
+        try #require(await starts.next() != nil)
+
+        let (disconnected, didDisconnect) = AsyncStream<Bool>.makeStream()
+        DeterministicTestResources.onDisconnect {
+            didDisconnect.yield(task.isCancelled)
+        }
+        await resources.cleanUp()
+
+        await #expect(throws: CancellationError.self) { try await task.value }
+        var disconnects = disconnected.makeAsyncIterator()
+        #expect(await disconnects.next() == true)
+    }
+}
