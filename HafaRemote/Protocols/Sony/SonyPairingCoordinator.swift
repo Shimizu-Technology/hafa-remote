@@ -167,6 +167,7 @@ actor SonyPairingCoordinator: SonyPairingCoordinating {
         }
         let ownership = channelOwnership
         let message = try SonyRemoteProtocolCodec.command(command)
+        try RemoteCommandWriteContext.check()
         try await controlChannel.send(message, ownership: ownership)
         try requireAttempt(generation)
     }
@@ -192,6 +193,7 @@ actor SonyPairingCoordinator: SonyPairingCoordinating {
             input, imeCounter: counters.ime, fieldCounter: counters.field)
         imeFocus.clear()
         let ownership = channelOwnership
+        try RemoteCommandWriteContext.check()
         try await controlChannel.send(message, ownership: ownership)
         try requireAttempt(generation)
     }

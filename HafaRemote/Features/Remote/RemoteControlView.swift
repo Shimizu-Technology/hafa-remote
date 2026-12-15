@@ -26,6 +26,10 @@ struct RemoteControlView: View {
     /// takes its own title, and never words a result as reaching a TV.
     var demoScreen: AnyView? = nil
     var navigationTitle = "Remote"
+    /// A new connection discards the previous controls' physical press owners.
+    var inputConnectionID: UUID? = nil
+    /// The live session admits physical input before SwiftUI can start independent tasks.
+    var submitCommand: RemoteControlInput? = nil
     let action: @MainActor @Sendable (RemoteCommand) async -> Void
     let textAction: @MainActor @Sendable (RemoteTextInput) async throws -> Void
     let powerOnAction: @MainActor @Sendable () async throws -> Void
@@ -331,10 +335,11 @@ struct RemoteControlView: View {
         ZStack(alignment: .topTrailing) {
             Group {
                 if usesSwipeNavigation {
-                    RemoteSwipeControl(isEnabled: canControlTV, action: action)
+                    RemoteSwipeControl(isEnabled: canControlTV, action: action, submitCommand: submitCommand)
                         .id(convenienceContext?.stableDeviceKey ?? tvName)
                 } else {
-                    DirectionPad(isEnabled: canControlTV, action: action)
+                    DirectionPad(isEnabled: canControlTV, action: handleControlInput)
+                        .id(inputConnectionID)
                 }
             }
             .frame(maxWidth: padSize)
@@ -602,7 +607,7 @@ struct RemoteControlView: View {
             isEnabled: canControlTV,
             size: controlSize,
             shape: .circle,
-            action: action
+            action: handleControlInput
         )
     }
 
@@ -615,9 +620,20 @@ struct RemoteControlView: View {
             isEnabled: canControlTV,
             size: dynamicTypeSize.isAccessibilitySize ? 64 : 50,
             shape: .circle,
-            action: action
+            action: handleControlInput
         )
         .frame(maxWidth: .infinity)
+    }
+
+    private func handleControlInput(_ command: RemoteCommand, hold: RemoteCommandHold?) {
+        if let submitCommand {
+            submitCommand(command, hold)
+        } else {
+            Task { @MainActor in
+                guard hold?.isActive != false else { return }
+                await action(command)
+            }
+        }
     }
 
     private func volumeStep(
@@ -633,8 +649,9 @@ struct RemoteControlView: View {
             repeatsWhileHeld: true,
             shape: .bare,
             fillsWidth: true,
-            action: action
+            action: handleControlInput
         )
+        .id(inputConnectionID)
     }
 
     private var isDemo: Bool { demoScreen != nil }

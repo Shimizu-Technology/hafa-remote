@@ -11,6 +11,7 @@
 		11DFB409FF879A160B1AB3C4 /* PrivateIPv4Address.swift in Sources */ = {isa = PBXBuildFile; fileRef = D90C5FC34ABBF76738E4A178 /* PrivateIPv4Address.swift */; };
 		171E7E17CB55F60A3B72A3A6 /* PublicBuildUITestHarness.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42BE995396BEBF9A4F8B13D1 /* PublicBuildUITestHarness.swift */; };
 		174B2BC669B6814751000001 /* RemoteSessionController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 174B2BC669B6814751000011 /* RemoteSessionController.swift */; };
+		174B2BC669B6814751000062 /* RemoteSessionWriteQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = 174B2BC669B6814751000162 /* RemoteSessionWriteQueue.swift */; };
 		174B2BC669B6814751000002 /* RemoteSessionState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 174B2BC669B6814751000012 /* RemoteSessionState.swift */; };
 		174B2BC669B6814751000003 /* RemoteSessionControllerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 174B2BC669B6814751000013 /* RemoteSessionControllerTests.swift */; };
 		174B2BC669B6814751000004 /* RemoteSessionStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 174B2BC669B6814751000014 /* RemoteSessionStore.swift */; };
@@ -159,6 +160,7 @@
 		10AAEEB17C3074710C8B3AD8 /* SamsungSetupView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SamsungSetupView.swift; sourceTree = "<group>"; };
 		11CFB329B0E5168B6E0EC74E /* SamsungPairingCoordinatorTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SamsungPairingCoordinatorTests.swift; sourceTree = "<group>"; };
 		174B2BC669B6814751000011 /* RemoteSessionController.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = RemoteSessionController.swift; sourceTree = "<group>"; };
+		174B2BC669B6814751000162 /* RemoteSessionWriteQueue.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = RemoteSessionWriteQueue.swift; sourceTree = "<group>"; };
 		174B2BC669B6814751000012 /* RemoteSessionState.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = RemoteSessionState.swift; sourceTree = "<group>"; };
 		174B2BC669B6814751000013 /* RemoteSessionControllerTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = RemoteSessionControllerTests.swift; sourceTree = "<group>"; };
 		174B2BC669B6814751000014 /* RemoteSessionStore.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = RemoteSessionStore.swift; sourceTree = "<group>"; };
@@ -502,6 +504,7 @@
 				B1200000000000000000000C /* MultiBrandSessionDriver.swift */,
 				174B2BC669B6814751000012 /* RemoteSessionState.swift */,
 				174B2BC669B6814751000011 /* RemoteSessionController.swift */,
+				174B2BC669B6814751000162 /* RemoteSessionWriteQueue.swift */,
 				174B2BC669B6814751000014 /* RemoteSessionStore.swift */,
 				275B2BC669B6814751000014 /* Persistence */,
 				275B2BC669B6814751000015 /* Networking */,
@@ -923,6 +926,7 @@
 				B1100000000000000000000C /* MultiBrandSessionDriver.swift in Sources */,
 				174B2BC669B6814751000002 /* RemoteSessionState.swift in Sources */,
 				174B2BC669B6814751000001 /* RemoteSessionController.swift in Sources */,
+				174B2BC669B6814751000062 /* RemoteSessionWriteQueue.swift in Sources */,
 				174B2BC669B6814751000004 /* RemoteSessionStore.swift in Sources */,
 				174B2BC669B6814751000005 /* RemoteControlButton.swift in Sources */,
 				174B2BC669B6814751000006 /* RemoteControlView.swift in Sources */,

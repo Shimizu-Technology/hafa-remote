@@ -392,22 +392,24 @@ struct RemoteConvenienceTests {
     }
 
     @Test("A held control ticks for its repeats; a new press starts over")
-    func repeatFeedbackTicks() {
+    func repeatFeedbackTicks() throws {
         var feedback = RemoteRepeatFeedback()
         feedback.pressChanged(true)
-        feedback.recordSend()
+        #expect(feedback.activation() == nil)
         #expect(feedback.ticks == 0)
-        feedback.recordSend()
-        feedback.recordSend()
+        let firstRepeat = feedback.activation()
+        let hold = try #require(firstRepeat)
+        #expect(feedback.activation() === hold)
         #expect(feedback.ticks == 2)
         feedback.pressChanged(false)
-        // Two quick separate taps: each is a new press, so neither ticks.
+        #expect(!hold.isActive)
+        // Taps that activate after finger lift have no repeat owner.
         feedback.pressChanged(true)
         feedback.pressChanged(false)
-        feedback.recordSend()
+        #expect(feedback.activation() == nil)
         feedback.pressChanged(true)
         feedback.pressChanged(false)
-        feedback.recordSend()
+        #expect(feedback.activation() == nil)
         #expect(feedback.ticks == 2)
     }
 
@@ -695,10 +697,14 @@ struct RemoteConvenienceTests {
         await driver.blockNextCommand()
         let command = Task { try await controller.send(.up, expectedDeviceKey: "samsung:synthetic-a") }
         await driver.waitUntilCommandBlocks()
+        let app = try TVAppShortcut(
+            name: "Synthetic", target: .samsung(appID: "synthetic-app", deepLink: true))
         let request = Task {
-            try await controller.convenience(.apps, expectedDeviceKey: "samsung:synthetic-a")
+            try await controller.convenience(.launch(app), expectedDeviceKey: "samsung:synthetic-a")
         }
-        await Task.yield()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while controller.waitingWriteCount == 0, ContinuousClock.now < deadline { await Task.yield() }
+        #expect(controller.waitingWriteCount == 1)
         await controller.connect(to: try target("synthetic-b"))
         _ = await command.result
         if case .success = await request.result { Issue.record("An old queued request must not execute") }

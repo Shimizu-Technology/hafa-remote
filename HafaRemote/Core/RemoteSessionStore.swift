@@ -20,6 +20,7 @@ final class RemoteSessionStore {
     private var diagnosticPairingStarted = false
     private var diagnosticConnectionCollection: DiagnosticCollectionToken?
 
+    private(set) var writeScope: RemoteSessionWriteQueue.Scope?
     private let controller: RemoteSessionController
     private let connectionWaitClock: any RemoteSessionClock
     private let stateSubscription = RemoteSessionStateSubscription()
@@ -32,6 +33,7 @@ final class RemoteSessionStore {
         diagnostics: DiagnosticRecorder? = nil
     ) {
         self.controller = controller
+        writeScope = controller.writeScope
         self.diagnostics = diagnostics ?? DiagnosticRecorder()
         self.connectionWaitClock = connectionWaitClock
         state = initialState
@@ -223,6 +225,7 @@ final class RemoteSessionStore {
                 update.state, replacing: state, collection: collection,
                 activityStartedAt: update.activityStartedAt)
         }
+        writeScope = update.writeScope
         lastProjectedStateAt = update.producedAt
         failedSamsungPairingTarget = update.failedSamsungPairingTarget
         state = update.state
@@ -230,6 +233,31 @@ final class RemoteSessionStore {
             lastConnectedTV = television
         } else if connectedTV == nil {
             lastConnectedTV = lastConnectedTV?.forgettingPowerObservation
+        }
+    }
+
+    func submitInput(
+        _ command: RemoteCommand, hold: RemoteCommandHold?, scope: RemoteSessionWriteQueue.Scope?
+    ) {
+        guard let scope, scope == writeScope, connectedTV?.stableDeviceKey == scope.deviceKey else { return }
+        let startedAt = ContinuousClock.now
+        let diagnosticScope = diagnosticDeviceKey
+        let collection = diagnostics.captureCollection()
+        controller.submitInput(command, scope: scope, hold: hold, startedAt: startedAt) {
+            [weak self] result in
+            Task { @MainActor in
+                switch result {
+                case .success:
+                    self?.recordDiagnosticDelivery(
+                        .commandSent, since: startedAt, scope: diagnosticScope, collection: collection)
+                case .failure(let error) where !(error is CancellationError):
+                    self?.recordDiagnosticDelivery(
+                        .commandDeliveryFailed, since: startedAt, scope: diagnosticScope,
+                        collection: collection)
+                case .failure:
+                    break
+                }
+            }
         }
     }
 
@@ -274,9 +302,7 @@ final class RemoteSessionStore {
         let scope = diagnosticDeviceKey
         let collection = diagnostics.captureCollection()
         do {
-            let response = try await controller.convenience(
-                request, expectedDeviceKey: expectedDeviceKey,
-                activityStartedAt: startedAt)
+            let response = try await controller.convenience(request, expectedDeviceKey: expectedDeviceKey)
             if request.changesTVState {
                 recordDiagnosticDelivery(.commandSent, since: startedAt, scope: scope, collection: collection)
             }

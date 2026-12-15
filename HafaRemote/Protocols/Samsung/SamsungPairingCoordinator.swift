@@ -241,8 +241,14 @@ actor SamsungPairingCoordinator: SamsungPairingCoordinating {
     }
 
     func convenience(_ request: TVConvenienceRequest) async throws -> TVConvenienceResponse {
+        try await convenience(request) { write in try await write() }
+    }
+
+    func convenience(_ request: TVConvenienceRequest, scheduleWrite: @escaping TVConvenienceWriteScheduler)
+        async throws -> TVConvenienceResponse
+    {
         let expectedKey = activeTV?.stableDeviceKey
-        let response = try await transport.convenience(request)
+        let response = try await transport.convenience(request, scheduleWrite: scheduleWrite)
         try Task.checkCancellation()
         guard activeTV?.stableDeviceKey == expectedKey else { throw CancellationError() }
         if case .apps = response, let tv = activeTV {

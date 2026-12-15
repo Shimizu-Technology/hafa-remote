@@ -147,6 +147,7 @@ actor VizioHTTPSClient: VizioHTTPClienting {
         guard let authToken else {
             throw VizioHTTPSClientError.notConnected
         }
+        try RemoteCommandWriteContext.check()
         _ = try await request(
             path: "/key_command/",
             method: "PUT",

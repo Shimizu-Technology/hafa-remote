@@ -338,6 +338,7 @@ struct RemoteSwipeControl: View {
     @Environment(\.scenePhase) private var scenePhase
     let isEnabled: Bool
     let action: @MainActor @Sendable (RemoteCommand) async -> Void
+    var submitCommand: RemoteControlInput? = nil
     @State private var commandTask: Task<Void, Never>?
     /// Bumped by `stop()`; every queued move checks it, so stopping cancels the whole queue.
     @State private var generation = 0
@@ -431,6 +432,10 @@ struct RemoteSwipeControl: View {
     private func send(_ command: RemoteCommand) {
         guard isEnabled, scenePhase == .active else { return }
         stepCount += 1
+        if let submitCommand {
+            submitCommand(command, nil)
+            return
+        }
         let previous = commandTask
         let queuedGeneration = generation
         commandTask = Task { @MainActor in

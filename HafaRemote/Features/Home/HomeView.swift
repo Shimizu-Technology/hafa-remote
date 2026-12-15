@@ -41,6 +41,7 @@ struct HomeView: View {
         NavigationStack {
             if let tv = presentedTV {
                 let savedTV = savedTV(for: tv)
+                let writeScope = session.writeScope
                 RemoteControlView(
                     tvName: displayName(for: tv),
                     modelName: tv.brand.presentedDeviceText(tv.modelName),
@@ -61,7 +62,12 @@ struct HomeView: View {
                     ) { request in
                         try await session.convenience(request, expectedDeviceKey: tv.stableDeviceKey)
                     },
-                    showTVs: { isShowingMyTVs = true }
+                    showTVs: { isShowingMyTVs = true },
+                    inputConnectionID: writeScope?.connectionID,
+                    submitCommand: { command, hold in
+                        guard isPresentedTVConnected else { return }
+                        session.submitInput(command, hold: hold, scope: writeScope)
+                    }
                 ) { command in
                     guard isPresentedTVConnected, session.connectedTV?.stableDeviceKey == tv.stableDeviceKey
                     else { return }

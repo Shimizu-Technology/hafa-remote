@@ -135,48 +135,52 @@ actor SamsungCommandTransport: SamsungTransporting {
     }
 
     func convenience(_ request: TVConvenienceRequest) async throws -> TVConvenienceResponse {
-        guard let socket = webSocket, liveness?.isClosed == false else {
+        try await convenience(request) { write in try await write() }
+    }
+
+    func convenience(_ request: TVConvenienceRequest, scheduleWrite: @escaping TVConvenienceWriteScheduler)
+        async throws -> TVConvenienceResponse
+    {
+        guard let socket = webSocket, let liveness, !liveness.isClosed else {
             throw SamsungConnectionError.notConnected
         }
         let query = appQuery
+        let requestCatalog: @Sendable () async throws -> Void = { [self] in
+            let message = try SamsungAppCodec.request()
+            _ = try await scheduleWrite { try await self.writeAppFrame(message, on: socket, peer: liveness) }
+        }
         switch request {
         case .apps:
-            let apps = try await listApps(on: socket, query: query)
+            let apps = try await query.query(send: requestCatalog)
             try Task.checkCancellation()
-            guard webSocket === socket, liveness?.isClosed == false else { throw CancellationError() }
+            guard webSocket === socket, !liveness.isClosed else { throw CancellationError() }
             return .apps(apps)
         case .launch(let app):
             guard app.target.brand == .samsung else { throw TVConvenienceError.wrongTV }
-            let serializer = commandSerializer
-            let available = try await query.catalogForLaunch {
-                try await serializer.perform {
-                    try await Self.performAppWrite { try await socket.send(SamsungAppCodec.request()) }
-                }
-            }
+            let available = try await query.catalogForLaunch(send: requestCatalog)
             try Task.checkCancellation()
-            guard webSocket === socket, liveness?.isClosed == false else { throw CancellationError() }
+            guard webSocket === socket, !liveness.isClosed else { throw CancellationError() }
             guard available.contains(where: { $0.target == app.target }) else {
                 throw TVConvenienceError.unavailable
             }
             let message = try SamsungAppCodec.launch(app)
-            try await commandSerializer.perform {
-                try await Self.performAppWrite { try await socket.send(message) }
+            return try await scheduleWrite { [self] in
+                try await writeAppFrame(message, on: socket, peer: liveness)
             }
-            return .sent
         default: throw TVConvenienceError.unavailable
         }
     }
 
-    private func listApps(on socket: URLSessionWebSocketTask, query: SamsungAppListQuery) async throws
-        -> [TVAppShortcut]
-    {
-        let message = try SamsungAppCodec.request()
-        let serializer = commandSerializer
-        return try await query.query {
-            try await serializer.perform {
-                try await Self.performAppWrite { try await socket.send(message) }
-            }
+    private func writeAppFrame(
+        _ message: URLSessionWebSocketTask.Message, on socket: URLSessionWebSocketTask, peer: TVPeerLiveness
+    ) async throws -> TVConvenienceResponse {
+        try Task.checkCancellation()
+        guard webSocket === socket, liveness === peer, !peer.isClosed else { throw CancellationError() }
+        try await commandSerializer.perform {
+            try RemoteCommandWriteContext.check()
+            try await Self.performAppWrite { try await socket.send(message) }
         }
+        return .sent
     }
 
     /// Preserves cancellation and the existing typed recovery path for app socket writes.
@@ -225,8 +229,11 @@ actor SamsungCommandTransport: SamsungTransporting {
         let message = try SamsungProtocolCodec.remoteMessage(for: command)
         do {
             try await commandSerializer.perform {
+                try RemoteCommandWriteContext.check()
                 try await webSocket.send(message)
             }
+        } catch let drop as RemoteSessionPreWriteDrop {
+            throw drop
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -241,11 +248,14 @@ actor SamsungCommandTransport: SamsungTransporting {
         let messages = try SamsungProtocolCodec.textMessages(for: input)
         do {
             try await commandSerializer.perform {
+                try RemoteCommandWriteContext.check()
                 for message in messages {
                     try Task.checkCancellation()
                     try await webSocket.send(message)
                 }
             }
+        } catch let drop as RemoteSessionPreWriteDrop {
+            throw drop
         } catch is CancellationError {
             throw CancellationError()
         } catch {

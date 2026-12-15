@@ -183,7 +183,13 @@ actor RemoteSessionController {
     private let driver: any RemoteSessionDriving
     private let clock: any RemoteSessionClock
     private let configuration: RemoteSessionConfiguration
+    // Keeps a cancellation-hostile transport write exclusive until it actually returns.
     private let commandSerializer = RemoteSessionCommandSerializer()
+    private nonisolated let writeQueue: RemoteSessionWriteQueue
+    private nonisolated let commandNow: @Sendable () -> ContinuousClock.Instant
+
+    nonisolated var writeScope: RemoteSessionWriteQueue.Scope? { writeQueue.scope }
+    nonisolated var waitingWriteCount: Int { writeQueue.waitingCount }
 
     private var isForeground = true
     private var lastNetworkReachability: Bool?
@@ -193,7 +199,7 @@ actor RemoteSessionController {
     /// the next foreground return tries it again so the remote is ready.
     private var poweredOffTarget: (addressText: String, target: TVConnectionTarget?)?
     private var pendingPowerOff: PowerOffIntent?
-    private var generation = UUID()
+    private var generation: UUID
     private var reconnectAttempt = 0
 
     private var connectionID: UUID?
@@ -215,8 +221,8 @@ actor RemoteSessionController {
     private var observationRefreshID: UUID?
     private var consecutiveHealthFailures = 0
     private var networkLossTask: Task<Void, Never>?
-    private var pendingCommandCount = 0
     private var commandTasks: [UUID: Task<Void, Error>] = [:]
+    private var convenienceTasks: [UUID: Task<TVConvenienceResponse, Error>] = [:]
     private var stateRequestID = UUID()
     private var publishedStateRequestID: UUID?
     private var publishedStateGeneration: UUID?
@@ -245,11 +251,22 @@ actor RemoteSessionController {
         driver: any RemoteSessionDriving,
         clock: any RemoteSessionClock = ContinuousRemoteSessionClock(),
         configuration: RemoteSessionConfiguration = .production,
-        initialState: RemoteSessionState = .idle
+        initialState: RemoteSessionState = .idle,
+        commandNow: @escaping @Sendable () -> ContinuousClock.Instant = { .now }
     ) {
         self.driver = driver
         self.clock = clock
         self.configuration = configuration
+        self.commandNow = commandNow
+        let initialGeneration = UUID()
+        generation = initialGeneration
+        let scope: RemoteSessionWriteQueue.Scope?
+        if case .connected(let tv) = initialState {
+            scope = .init(generation: initialGeneration, deviceKey: tv.stableDeviceKey)
+        } else {
+            scope = nil
+        }
+        writeQueue = RemoteSessionWriteQueue(scope: scope)
         state = initialState
         publishedStateRequestID = stateRequestID
         publishedStateGeneration = generation
@@ -297,7 +314,7 @@ actor RemoteSessionController {
         guard update.requestID == stateRequestID, update.generation == generation else { return false }
         if case .connected = update.state {
             guard case .connected = state else { return false }
-            return peerLiveness?.isClosed != true
+            return update.writeScope == writeScope && peerLiveness?.isClosed != true
         }
         return true
     }
@@ -310,7 +327,8 @@ actor RemoteSessionController {
         RemoteSessionStateUpdate(
             state: state, failedSamsungPairingTarget: failedSamsungPairingTarget,
             requestID: publishedStateRequestID ?? stateRequestID,
-            generation: publishedStateGeneration ?? generation, producedAt: publishedStateProducedAt,
+            generation: publishedStateGeneration ?? generation, writeScope: writeScope,
+            producedAt: publishedStateProducedAt,
             activityStartedAt: publishedActivityStartedAt)
     }
 
@@ -385,120 +403,160 @@ actor RemoteSessionController {
             generation: requestedGeneration, isReconnect: false, activityStartedAt: activityStartedAt)
     }
 
+    /// Called synchronously by a UI activation, before creating any command task.
+    @discardableResult
+    nonisolated func submitInput(
+        _ command: RemoteCommand, scope: RemoteSessionWriteQueue.Scope, hold: RemoteCommandHold? = nil,
+        startedAt: ContinuousClock.Instant? = nil,
+        completion: @escaping @Sendable (Result<Void, Error>) -> Void = { _ in }
+    ) -> Bool {
+        enqueue(scope: scope, hold: hold, startedAt: startedAt ?? commandNow(), completion: completion) {
+            [weak self] entry in
+            guard let self else { throw CancellationError() }
+            try await self.writeCommand(command, entry: entry)
+        } != nil
+    }
+
+    private nonisolated func enqueue(
+        scope: RemoteSessionWriteQueue.Scope, hold: RemoteCommandHold? = nil,
+        startedAt: ContinuousClock.Instant,
+        completion: @escaping @Sendable (Result<Void, Error>) -> Void = { _ in },
+        _ run: @escaping @Sendable (RemoteSessionWriteQueue.Entry) async throws -> Void
+    ) -> RemoteSessionWriteQueue.Entry? {
+        guard
+            let admission = writeQueue.append(
+                scope: scope, hold: hold, startedAt: startedAt, run: run, completion: completion)
+        else { return nil }
+        if admission.startDrain { Task { await drainWrites() } }
+        return admission.entry
+    }
+
+    private func drainWrites() async {
+        while let entry = writeQueue.next() {
+            let task = Task { try await entry.run(entry) }
+            entry.install(task)
+            writeQueue.finish(entry, outcome: await task.result)
+        }
+        if peerLiveness == nil { startHealthChecks(generation: generation) }
+    }
+
+    private func requireWriteScope(_ expectedDeviceKey: String?) throws -> RemoteSessionWriteQueue.Scope {
+        try Task.checkCancellation()
+        guard case .connected(let tv) = state, isForeground,
+            expectedDeviceKey == nil || expectedDeviceKey == tv.stableDeviceKey
+        else {
+            if expectedDeviceKey != nil { throw TVConvenienceError.wrongTV }
+            throw RemoteSessionControllerError.notConnected
+        }
+        guard peerLiveness?.isClosed != true, let scope = writeScope, scope.generation == generation else {
+            throw RemoteSessionControllerError.notConnected
+        }
+        return scope
+    }
+
+    private func queueWrite(
+        scope: RemoteSessionWriteQueue.Scope, startedAt: ContinuousClock.Instant,
+        _ run: @escaping @Sendable (RemoteSessionWriteQueue.Entry) async throws -> Void
+    ) async throws {
+        try Task.checkCancellation()
+        guard let entry = enqueue(scope: scope, startedAt: startedAt, run) else { throw CancellationError() }
+        let queue = writeQueue
+        try await withTaskCancellationHandler {
+            try await entry.wait()
+        } onCancel: {
+            queue.cancel(entry)
+        }
+    }
+
     func send(
         _ command: RemoteCommand, expectedDeviceKey: String? = nil,
         activityStartedAt: ContinuousClock.Instant = .now
     ) async throws {
-        try await sendCommand(
-            command, expectedDeviceKey: expectedDeviceKey, activityStartedAt: activityStartedAt)
-    }
-
-    private func sendCommand(
-        _ command: RemoteCommand, expectedDeviceKey: String?, completesPowerOff: Bool = false,
-        activityStartedAt: ContinuousClock.Instant
-    ) async throws {
-        let requestedGeneration = generation
-        if let expectedDeviceKey {
-            guard case .connected(let tv) = state, tv.stableDeviceKey == expectedDeviceKey else {
-                throw TVConvenienceError.wrongTV
-            }
-        }
-        if case .connected(let television) = state,
-            !television.capabilities.contains(command.requiredCapability)
-        {
-            throw TVDriverError.unsupportedCommand
-        }
-        try await performSend(
-            recoverCancelledWrite: true, completesPowerOff: completesPowerOff,
-            activityStartedAt: activityStartedAt
-        ) { [weak self] in
+        let scope = try requireWriteScope(expectedDeviceKey)
+        try await queueWrite(scope: scope, startedAt: activityStartedAt) { [weak self] entry in
             guard let self else { throw CancellationError() }
-            try await self.executeCommand(
-                command, expectedDeviceKey: expectedDeviceKey, completesPowerOff: completesPowerOff,
-                generation: requestedGeneration)
+            try await self.writeCommand(command, entry: entry)
         }
     }
 
-    private func executeCommand(
-        _ command: RemoteCommand, expectedDeviceKey: String?, completesPowerOff: Bool,
-        generation requestedGeneration: UUID
+    private func writeCommand(
+        _ command: RemoteCommand, entry: RemoteSessionWriteQueue.Entry, completesPowerOff: Bool = false
     ) async throws {
-        try Task.checkCancellation()
-        guard generation == requestedGeneration, isForeground, case .connected(let tv) = state,
-            expectedDeviceKey == nil || expectedDeviceKey == tv.stableDeviceKey
-        else { throw CancellationError() }
-        guard tv.capabilities.contains(command.requiredCapability) else {
-            throw TVDriverError.unsupportedCommand
+        try await performSend(entry, completesPowerOff: completesPowerOff) { [weak self] in
+            guard let self else { throw CancellationError() }
+            try await self.checkCommandCapability(command)
+            try await self.driver.send(command)
         }
-        if completesPowerOff {
-            guard peerLiveness?.isClosed != true else { throw RemoteSessionControllerError.notConnected }
-            // Earlier commands retain immediate recovery while this request waits in the FIFO.
-            pendingPowerOff?.isWriting = true
-        }
-        try await driver.send(command)
+    }
+
+    private func checkCommandCapability(_ command: RemoteCommand) throws {
+        guard case .connected(let television) = state,
+            television.capabilities.contains(command.requiredCapability)
+        else { throw TVDriverError.unsupportedCommand }
     }
 
     func sendText(
         _ input: RemoteTextInput, expectedDeviceKey: String? = nil,
         activityStartedAt: ContinuousClock.Instant = .now
     ) async throws {
-        let requestedGeneration = generation
-        try await performSend(recoverCancelledWrite: true, activityStartedAt: activityStartedAt) {
-            [weak self] in
+        let scope = try requireWriteScope(expectedDeviceKey)
+        try await queueWrite(scope: scope, startedAt: activityStartedAt) { [weak self] entry in
             guard let self else { throw CancellationError() }
-            try await self.executeText(
-                input, expectedDeviceKey: expectedDeviceKey, generation: requestedGeneration)
+            try await self.performSend(entry) { try await self.driver.sendText(input) }
         }
-    }
-
-    private func executeText(
-        _ input: RemoteTextInput, expectedDeviceKey: String?, generation requestedGeneration: UUID
-    ) async throws {
-        try Task.checkCancellation()
-        guard generation == requestedGeneration, isForeground, case .connected(let tv) = state,
-            expectedDeviceKey == nil || expectedDeviceKey == tv.stableDeviceKey
-        else { throw CancellationError() }
-        try await driver.sendText(input)
     }
 
     func convenience(
-        _ request: TVConvenienceRequest, expectedDeviceKey: String,
-        activityStartedAt: ContinuousClock.Instant = .now
-    ) async throws
-        -> TVConvenienceResponse
-    {
-        guard case .connected(let tv) = state, tv.stableDeviceKey == expectedDeviceKey, isForeground else {
-            throw TVConvenienceError.wrongTV
-        }
-        let requestedGeneration = generation
-        let box = TVConvenienceResultBox()
-        try await performSend(
-            optionalFeature: !request.changesTVState, isConvenienceRequest: true,
-            recoverCancelledWrite: request.changesTVState,
-            timeout: .seconds(10), activityStartedAt: activityStartedAt
-        ) { [weak self] in
-            guard let self else { throw CancellationError() }
-            let response = try await self.executeConvenience(
-                request, expectedDeviceKey: expectedDeviceKey, generation: requestedGeneration)
-            await box.store(response)
-        }
-        guard generation == requestedGeneration, isForeground, case .connected(let current) = state,
-            current.stableDeviceKey == expectedDeviceKey
-        else { throw CancellationError() }
-        let response = try await box.value()
-        await refreshObservation()
-        guard generation == requestedGeneration else { throw CancellationError() }
-        return response
-    }
-
-    private func executeConvenience(
-        _ request: TVConvenienceRequest, expectedDeviceKey: String, generation requestedGeneration: UUID
+        _ request: TVConvenienceRequest, expectedDeviceKey: String
     ) async throws -> TVConvenienceResponse {
+        let scope = try requireWriteScope(expectedDeviceKey)
+        let scheduleWrite: TVConvenienceWriteScheduler = { [weak self] write in
+            guard let self else { throw CancellationError() }
+            let box = TVConvenienceResultBox()
+            try await self.queueWrite(scope: scope, startedAt: self.commandNow()) { entry in
+                try await self.performSend(entry, isConvenienceRequest: true, timeout: .seconds(10)) {
+                    let response = try await write()
+                    await box.store(response)
+                }
+            }
+            return try await box.value()
+        }
+        let requestID = UUID()
+        let driver = driver
+        let clock = clock
+        let task = Task {
+            try Task.checkCancellation()
+            if request.changesTVState {
+                return try await driver.convenience(request, scheduleWrite: scheduleWrite)
+            }
+            do {
+                return try await RemoteSessionTimeout.run(
+                    operation: .send, timeout: .seconds(10), clock: clock
+                ) {
+                    try await driver.convenience(request, scheduleWrite: scheduleWrite)
+                }
+            } catch is RemoteSessionControllerError {
+                throw TVConvenienceError.timedOut
+            } catch let error as TVConvenienceError {
+                throw error
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw TVConvenienceError.unavailable
+            }
+        }
+        convenienceTasks[requestID] = task
+        defer { convenienceTasks[requestID] = nil }
+        let response = try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
         try Task.checkCancellation()
-        guard generation == requestedGeneration, isForeground, case .connected(let tv) = state,
-            tv.stableDeviceKey == expectedDeviceKey
-        else { throw CancellationError() }
-        return try await driver.convenience(request)
+        guard writeScope == scope else { throw CancellationError() }
+        await refreshObservation()
+        guard generation == scope.generation else { throw CancellationError() }
+        return response
     }
 
     /// Refreshes optional power evidence after an explicit action without claiming success.
@@ -539,47 +597,39 @@ actor RemoteSessionController {
     }
 
     private func performSend(
-        optionalFeature: Bool = false,
+        _ entry: RemoteSessionWriteQueue.Entry,
         isConvenienceRequest: Bool = false,
-        recoverCancelledWrite: Bool = false,
         completesPowerOff: Bool = false,
         timeout requestedTimeout: Duration? = nil,
-        activityStartedAt: ContinuousClock.Instant = .now,
         _ operation: @escaping @Sendable () async throws -> Void
     ) async throws {
-        guard case .connected = state, peerLiveness?.isClosed != true else {
-            throw RemoteSessionControllerError.notConnected
-        }
-
-        let commandGeneration = generation
-        pendingCommandCount += 1
-        defer { finishPendingCommand() }
-        if peerLiveness == nil { await pauseHealthChecksForCommand() }
-        let cancellationClosesTransport: Bool
-        if recoverCancelledWrite {
-            cancellationClosesTransport = await driver.cancellationInvalidatesConnection()
-        } else {
-            cancellationClosesTransport = false
-        }
-        try Task.checkCancellation()
-        guard generation == commandGeneration, case .connected = state, peerLiveness?.isClosed != true else {
-            throw RemoteSessionControllerError.notConnected
+        try entry.check(now: commandNow())
+        let commandGeneration = entry.scope.generation
+        let activityStartedAt = entry.startedAt
+        guard writeScope == entry.scope, generation == commandGeneration, peerLiveness?.isClosed != true
+        else {
+            throw CancellationError()
         }
 
         let commandID = UUID()
-        let commandSerializer = commandSerializer
         let clock = clock
         let timeout = requestedTimeout ?? configuration.commandTimeout
         let execution = RemoteSessionCommandExecution()
         let task = Task {
-            try await RemoteSessionTimeout.run(
-                operation: .send,
-                timeout: timeout,
-                clock: clock
-            ) {
+            try await RemoteSessionTimeout.runWithExtendableDeadline(
+                operation: .send, initialTimeout: entry.maximumAge, clock: clock,
+                preWriteTimeout: { execution.expireBeforeWriting() }
+            ) { [self] armWriteDeadline in
+                if await peerLiveness == nil { await pauseHealthChecksForCommand() }
+                let invalidatesConnection = await driver.cancellationInvalidatesConnection()
                 try await commandSerializer.perform {
-                    execution.begin()
-                    try await operation()
+                    try await executeWrite(
+                        entry, execution: execution, invalidatesConnection: invalidatesConnection,
+                        completesPowerOff: completesPowerOff
+                    ) {
+                        armWriteDeadline(timeout)
+                        try await operation()
+                    }
                 }
             }
         }
@@ -595,7 +645,7 @@ actor RemoteSessionController {
             commandTasks[commandID] = nil
             // A completed power-off write still needs to commit its shutdown intent.
             if !completesPowerOff { try Task.checkCancellation() }
-            if generation == commandGeneration, case .connected = state, peerLiveness == nil {
+            if writeScope == entry.scope, peerLiveness == nil {
                 consecutiveHealthFailures = 0
             }
         } catch {
@@ -605,9 +655,9 @@ actor RemoteSessionController {
             #if !HAFA_PUBLIC_BUILD
                 if isConvenienceRequest, error is VizioProtocolError { throw TVConvenienceError.unavailable }
             #endif
-            if optionalFeature, let timeout = error as? RemoteSessionControllerError, case .timedOut = timeout
-            {
-                throw TVConvenienceError.timedOut
+            // The deadline before the write slot and a released/expired input say nothing about the socket.
+            if error is RemoteSessionPreWriteDrop || !execution.hasBegun {
+                throw CancellationError()
             }
             let wasCancelled = Task.isCancelled || error is CancellationError
             if !wasCancelled,
@@ -624,7 +674,7 @@ actor RemoteSessionController {
                 if wasCancelled { throw CancellationError() }
                 throw error
             }
-            if wasCancelled, cancellationClosesTransport, execution.hasBegun, generation == commandGeneration,
+            if wasCancelled, execution.invalidatesConnectionOnCancel, writeScope == entry.scope,
                 isForeground
             {
                 // This driver can close its connection when a write is cancelled.
@@ -637,12 +687,7 @@ actor RemoteSessionController {
                     scheduleReconnect(generation: commandGeneration, activityStartedAt: activityStartedAt)
                 }
             }
-            if generation == commandGeneration, !wasCancelled {
-                let queuedCommands = Array(commandTasks.values)
-                commandTasks.removeAll()
-                for queuedCommand in queuedCommands {
-                    queuedCommand.cancel()
-                }
+            if writeScope == entry.scope, !wasCancelled {
                 let shouldReconnect: Bool
                 if let timeoutError = error as? RemoteSessionControllerError {
                     transition(
@@ -670,19 +715,43 @@ actor RemoteSessionController {
         }
     }
 
+    private func executeWrite(
+        _ entry: RemoteSessionWriteQueue.Entry, execution: RemoteSessionCommandExecution,
+        invalidatesConnection: Bool, completesPowerOff: Bool, _ operation: () async throws -> Void
+    ) async throws {
+        try entry.check(now: commandNow())
+        guard generation == entry.scope.generation, writeScope == entry.scope, isForeground,
+            peerLiveness?.isClosed != true
+        else { throw CancellationError() }
+        try execution.begin(invalidatesConnection: invalidatesConnection)
+        if completesPowerOff {
+            // Earlier writes still own recovery while a power-off waits for its turn.
+            pendingPowerOff?.isWriting = true
+        }
+        let commandNow = commandNow
+        let queue = writeQueue
+        let authorize: @Sendable () throws -> Void = {
+            try entry.check(now: commandNow())
+            guard queue.scope == entry.scope else { throw RemoteSessionPreWriteDrop() }
+            queue.beganWriting(entry)
+        }
+        try await RemoteCommandWriteContext.$authorize.withValue(authorize, operation: operation)
+    }
+
     func powerOffAndDisconnect(expectedDeviceKey: String, activityStartedAt: ContinuousClock.Instant = .now)
         async throws -> Bool
     {
-        let ownerGeneration = generation
-        guard case .connected(let tv) = state, tv.stableDeviceKey == expectedDeviceKey else {
-            throw TVConvenienceError.wrongTV
-        }
+        let scope = try requireWriteScope(expectedDeviceKey)
+        let ownerGeneration = scope.generation
+        let teardownGeneration = UUID()
         guard pendingPowerOff?.generation != ownerGeneration else { throw CancellationError() }
         pendingPowerOff = PowerOffIntent(generation: ownerGeneration)
         do {
-            try await sendCommand(
-                .powerOff, expectedDeviceKey: expectedDeviceKey, completesPowerOff: true,
-                activityStartedAt: activityStartedAt)
+            try await queueWrite(scope: scope, startedAt: activityStartedAt) { [weak self] entry in
+                guard let self else { throw CancellationError() }
+                try await self.writeCommand(.powerOff, entry: entry, completesPowerOff: true)
+                try await self.finishPowerOff(entry, teardownGeneration: teardownGeneration)
+            }
         } catch {
             if pendingPowerOff?.generation == ownerGeneration { pendingPowerOff = nil }
             if let peerLiveness, peerLiveness.isClosed {
@@ -690,21 +759,25 @@ actor RemoteSessionController {
             }
             throw error
         }
-        if pendingPowerOff?.generation == ownerGeneration { pendingPowerOff = nil }
-        guard generation == ownerGeneration, case .connected(let television) = state,
-            television.stableDeviceKey == expectedDeviceKey
-        else { throw CancellationError() }
-        generation = UUID()
-        let teardownGeneration = generation
+        return generation == teardownGeneration
+    }
+
+    private func finishPowerOff(_ entry: RemoteSessionWriteQueue.Entry, teardownGeneration: UUID) async throws
+    {
+        guard generation == entry.scope.generation, writeScope == entry.scope else {
+            throw CancellationError()
+        }
+        pendingPowerOff = nil
+        generation = teardownGeneration
         poweredOffTarget = targetAddressText.map { ($0, connectionTarget) }
         targetAddressText = nil
         connectionTarget = nil
         reconnectAttempt = 0
-        await cancelInFlightWork()
-        guard generation == teardownGeneration else { return false }
-        transition(to: .idle, activityStartedAt: activityStartedAt)
+        let drain = cancelSessionWork(exceptWrite: entry)
+        await drain()
+        guard generation == teardownGeneration else { return }
+        transition(to: .idle, activityStartedAt: entry.startedAt)
         await disconnectDriverWithinLimit()
-        return generation == teardownGeneration
     }
 
     func disconnect() async {
@@ -1332,7 +1405,10 @@ actor RemoteSessionController {
     }
 
     /// Invalidates ownership before returning a drain for the cancelled work.
-    private func cancelSessionWork() -> @Sendable () async -> Void {
+    private func cancelSessionWork(exceptWrite: RemoteSessionWriteQueue.Entry? = nil)
+        -> @Sendable () async -> Void
+    {
+        writeQueue.setScope(nil, cancellingActive: true, except: exceptWrite)
         stopPeerMonitoring()
         observationTask?.cancel()
         observationTask = nil
@@ -1356,6 +1432,9 @@ actor RemoteSessionController {
         self.connectionTask = nil
         connectionID = nil
         connectionTask?.cancel()
+
+        for task in convenienceTasks.values { task.cancel() }
+        convenienceTasks.removeAll()
 
         let commandTasks = Array(commandTasks.values)
         self.commandTasks.removeAll()
@@ -1480,8 +1559,7 @@ actor RemoteSessionController {
             generation == requestedGeneration,
             isForeground,
             case .connected = state,
-            pendingCommandCount == 0,
-            commandTasks.isEmpty
+            commandTasks.isEmpty, !writeQueue.hasWork
         else {
             return
         }
@@ -1525,7 +1603,7 @@ actor RemoteSessionController {
             return
         }
         healthScheduleTask = nil
-        guard pendingCommandCount == 0, commandTasks.isEmpty else { return }
+        guard commandTasks.isEmpty, !writeQueue.hasWork else { return }
 
         let probeID = UUID()
         let driver = driver
@@ -1618,12 +1696,6 @@ actor RemoteSessionController {
 
         _ = await healthScheduleTask?.result
         _ = await healthProbeTask?.result
-    }
-
-    private func finishPendingCommand() {
-        pendingCommandCount = max(0, pendingCommandCount - 1)
-        guard pendingCommandCount == 0, case .connected = state, peerLiveness == nil else { return }
-        startHealthChecks(generation: generation)
     }
 
     private func scheduleNetworkLossConfirmation(
@@ -1773,6 +1845,13 @@ actor RemoteSessionController {
                 observationTask = nil
             }
         }
+        if case .connected(let tv) = newState {
+            if writeScope?.generation != generation || writeScope?.deviceKey != tv.stableDeviceKey {
+                writeQueue.setScope(.init(generation: generation, deviceKey: tv.stableDeviceKey))
+            }
+        } else {
+            writeQueue.setScope(nil)
+        }
         state = newState
         failedSamsungPairingTarget = samsungRepairTarget
         publishedStateRequestID = stateRequestID
@@ -1875,6 +1954,7 @@ private enum RemoteSessionTimeout {
         operation: RemoteSessionOperation,
         initialTimeout: Duration,
         clock: any RemoteSessionClock,
+        preWriteTimeout: @escaping @Sendable () -> Bool = { false },
         work:
             @escaping @Sendable (
                 @escaping @Sendable (Duration) -> Void
@@ -1883,7 +1963,11 @@ private enum RemoteSessionTimeout {
         let race = RemoteSessionTimeoutRace<Value>()
         let deadline = RemoteSessionResettableDeadline()
         let expire: @Sendable () -> Void = {
-            race.resolve(.failure(RemoteSessionControllerError.timedOut(operation)))
+            if preWriteTimeout() {
+                race.resolve(.failure(RemoteSessionPreWriteDrop()))
+            } else {
+                race.resolve(.failure(RemoteSessionControllerError.timedOut(operation)))
+            }
         }
         deadline.arm(timeout: initialTimeout, clock: clock, onExpire: expire)
 
@@ -1967,7 +2051,7 @@ private final class RemoteSessionResettableDeadline: @unchecked Sendable {
 }
 
 /// Resolves a timeout race once without structurally awaiting a task that ignores cancellation.
-private final class RemoteSessionTimeoutRace<Value: Sendable>: @unchecked Sendable {
+final class RemoteSessionTimeoutRace<Value: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<Value, Error>?
     private var pendingResult: Result<Value, Error>?
@@ -2064,14 +2148,25 @@ private actor RemoteSessionCommandSerializer {
 private final class RemoteSessionCommandExecution: @unchecked Sendable {
     private let lock = NSLock()
     private var began = false
-    func begin() {
-        lock.lock()
-        defer { lock.unlock() }
-        began = true
+    private var preWriteExpired = false
+    private var invalidatesConnection = false
+
+    func begin(invalidatesConnection: Bool) throws {
+        try lock.withLock {
+            guard !preWriteExpired else { throw RemoteSessionPreWriteDrop() }
+            began = true
+            self.invalidatesConnection = invalidatesConnection
+        }
     }
-    var hasBegun: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return began
+
+    func expireBeforeWriting() -> Bool {
+        lock.withLock {
+            guard !began else { return false }
+            preWriteExpired = true
+            return true
+        }
     }
+
+    var hasBegun: Bool { lock.withLock { began } }
+    var invalidatesConnectionOnCancel: Bool { lock.withLock { invalidatesConnection } }
 }

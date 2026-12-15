@@ -29,6 +29,40 @@ final class HafaRemoteConvenienceUITests: XCTestCase {
     }
 
     @MainActor
+    func testPadAndVolumeHoldReleaseDropUnsentRepeats() {
+        let app = launch(
+            extra: [
+                "-convenience-hold-trace", "-convenience-visible-trace", "-remoteUsesSwipeNavigation", "NO",
+            ])
+        let select = app.buttons["remote-select"]
+        let finishWrite = app.buttons["finishFixtureWrite"]
+        let up = app.buttons["remote-up"]
+        reveal(up, in: app)
+        up.press(forDuration: 1.2)
+        let trace = app.staticTexts["convenienceFixtureTrace"]
+        let repeatObserved = expectation(
+            for: NSPredicate(format: "label BEGINSWITH %@", "up,up"), evaluatedWith: trace)
+        XCTAssertEqual(XCTWaiter.wait(for: [repeatObserved], timeout: 5), .completed)
+        let committedUp = trace.label
+
+        var expected = committedUp
+        for key in ["down", "volumeUp"] {
+            let button = app.buttons["remote-\(key)"]
+            reveal(button, in: app)
+            XCTAssertTrue(button.isHittable)
+            button.press(forDuration: 1.2)
+            expected += ",\(key)"
+            assertTrace(expected, in: app)
+            finishWrite.tap()
+            reveal(select, in: app, direction: .down)
+            select.tap()
+            expected += ",select"
+            assertTrace(expected, in: app)
+        }
+        attach(app, name: "Samsung-pad-and-volume-hold-release")
+    }
+
+    @MainActor
     func testSamsungFavoritesStayWithTheirTVAndStarDoesNotLaunch() {
         let app = launch()
         openMore(app)

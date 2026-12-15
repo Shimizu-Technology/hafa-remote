@@ -90,20 +90,29 @@ actor SamsungAppListQuery {
             try await withCheckedThrowingContinuation { continuation in
                 self.continuation = continuation
                 requestID = id
-                timeoutTask = Task { [weak self] in
-                    do {
-                        try await Task.sleep(for: timeout)
-                        await self?.finish(id: id, result: .failure(TVConvenienceError.timedOut))
-                    } catch {}
-                }
                 sendTask = Task { [weak self] in
-                    do { try await send() } catch { await self?.finish(id: id, result: .failure(error)) }
+                    do {
+                        try await send()
+                        await self?.startResponseDeadline(id: id, timeout: timeout)
+                    } catch {
+                        await self?.finish(id: id, result: .failure(error))
+                    }
                 }
             }
         } onCancel: {
             Task { await self.finish(id: id, result: .failure(CancellationError())) }
         }
     }
+    private func startResponseDeadline(id: UUID, timeout: Duration) {
+        guard requestID == id else { return }
+        timeoutTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: timeout)
+                await self?.finish(id: id, result: .failure(TVConvenienceError.timedOut))
+            } catch {}
+        }
+    }
+
     func receive(_ result: Result<[TVAppShortcut], Error>) {
         guard let requestID else { return }
         finish(id: requestID, result: result)
@@ -118,7 +127,7 @@ actor SamsungAppListQuery {
         self.continuation = nil
         requestID = nil
         timeoutTask?.cancel()
-        sendTask?.cancel()
+        if case .failure = result { sendTask?.cancel() }
         timeoutTask = nil
         sendTask = nil
         if case .failure = result { acceptsQueries = false }

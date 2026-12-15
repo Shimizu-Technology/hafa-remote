@@ -22,6 +22,7 @@ struct RemoteSessionStateUpdate: Equatable, Sendable {
     let failedSamsungPairingTarget: TVConnectionTarget?
     let requestID: UUID
     let generation: UUID
+    let writeScope: RemoteSessionWriteQueue.Scope?
     let producedAt: ContinuousClock.Instant
     /// Initiation of the causal operation, not the later publication/completion.
     let activityStartedAt: ContinuousClock.Instant

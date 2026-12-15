@@ -1,0 +1,202 @@
+import Foundation
+import os
+
+/// A physical press owns its repeat ticks. Releasing it never cancels a write already sent.
+final class RemoteCommandHold: Sendable {
+    let id = UUID()
+    private let state = OSAllocatedUnfairLock(initialState: true)
+
+    var isActive: Bool { state.withLock { $0 } }
+
+    func release() { state.withLock { $0 = false } }
+}
+
+struct RemoteSessionPreWriteDrop: Error {}
+
+/// Checked again where a driver hands a command to its transport.
+enum RemoteCommandWriteContext {
+    @TaskLocal static var authorize: (@Sendable () throws -> Void)?
+
+    static func check() throws {
+        try Task.checkCancellation()
+        try authorize?()
+    }
+}
+
+/// One ingress for synchronous input and asynchronous session requests. The lock orders admission
+/// when SwiftUI calls in, before a task can suspend or reach a driver. Only the session drains it.
+final class RemoteSessionWriteQueue: Sendable {
+    struct Scope: Equatable, Sendable {
+        let generation: UUID
+        let deviceKey: String
+        let connectionID = UUID()
+    }
+
+    final class Entry: Sendable {
+        let sequence: UInt64
+        let scope: Scope
+        let hold: RemoteCommandHold?
+        let startedAt: ContinuousClock.Instant
+        let run: @Sendable (Entry) async throws -> Void
+        private let completion: @Sendable (Result<Void, Error>) -> Void
+        private let result = RemoteSessionTimeoutRace<Void>()
+        private struct State: Sendable {
+            var task: Task<Void, Error>?
+            var cancelled = false
+        }
+        private let state = OSAllocatedUnfairLock(initialState: State())
+
+        init(
+            sequence: UInt64, scope: Scope, hold: RemoteCommandHold?, startedAt: ContinuousClock.Instant,
+            run: @escaping @Sendable (Entry) async throws -> Void,
+            completion: @escaping @Sendable (Result<Void, Error>) -> Void
+        ) {
+            self.sequence = sequence
+            self.scope = scope
+            self.hold = hold
+            self.startedAt = startedAt
+            self.run = run
+            self.completion = completion
+        }
+
+        func install(_ task: Task<Void, Error>) {
+            let cancelled = state.withLock {
+                $0.task = task
+                return $0.cancelled
+            }
+            if cancelled { task.cancel() }
+        }
+
+        func cancel() {
+            let task = state.withLock {
+                $0.cancelled = true
+                return $0.task
+            }
+            task?.cancel()
+        }
+
+        var maximumAge: Duration { hold == nil ? .seconds(3) : .milliseconds(250) }
+
+        func check(now: ContinuousClock.Instant) throws {
+            try Task.checkCancellation()
+            let age = startedAt.duration(to: now)
+            guard !state.withLock({ $0.cancelled }), hold?.isActive != false, age < maximumAge else {
+                throw RemoteSessionPreWriteDrop()
+            }
+        }
+
+        func finish(_ outcome: Result<Void, Error>) {
+            state.withLock { $0.task = nil }
+            let outcome = outcome.mapError { $0 is RemoteSessionPreWriteDrop ? CancellationError() : $0 }
+            result.resolve(outcome)
+            completion(outcome)
+        }
+
+        func wait() async throws {
+            try await withCheckedThrowingContinuation { result.install($0) }
+        }
+    }
+
+    private struct State: Sendable {
+        var scope: Scope?
+        var sequence: UInt64 = 0
+        var draining = false
+        var waiting: [Entry] = []
+        var active: Entry?
+        var pendingRepeats: [UUID: UInt64] = [:]
+    }
+
+    private let state: OSAllocatedUnfairLock<State>
+
+    init(scope: Scope?) {
+        state = OSAllocatedUnfairLock(initialState: State(scope: scope))
+    }
+
+    var scope: Scope? { state.withLock { $0.scope } }
+    var waitingCount: Int { state.withLock { $0.waiting.count } }
+    var hasWork: Bool { state.withLock { $0.draining } }
+
+    func append(
+        scope: Scope, hold: RemoteCommandHold?, startedAt: ContinuousClock.Instant,
+        run: @escaping @Sendable (Entry) async throws -> Void,
+        completion: @escaping @Sendable (Result<Void, Error>) -> Void
+    ) -> (entry: Entry, startDrain: Bool)? {
+        state.withLock {
+            guard $0.scope == scope else { return nil }
+            if let hold {
+                guard hold.isActive, $0.pendingRepeats[hold.id] == nil else { return nil }
+            }
+            $0.sequence += 1
+            if let hold { $0.pendingRepeats[hold.id] = $0.sequence }
+            let entry = Entry(
+                sequence: $0.sequence, scope: scope, hold: hold, startedAt: startedAt, run: run,
+                completion: completion)
+            $0.waiting.append(entry)
+            let startDrain = !$0.draining
+            $0.draining = true
+            return (entry, startDrain)
+        }
+    }
+
+    func next() -> Entry? {
+        state.withLock {
+            guard !$0.waiting.isEmpty else {
+                $0.draining = false
+                return nil
+            }
+            let entry = $0.waiting.removeFirst()
+            $0.active = entry
+            return entry
+        }
+    }
+
+    func cancel(_ entry: Entry) {
+        let wasWaiting = state.withLock { state in
+            guard let index = state.waiting.firstIndex(where: { $0.sequence == entry.sequence }) else {
+                return false
+            }
+            state.waiting.remove(at: index)
+            Self.clearRepeatSlot(for: entry, in: &state)
+            return true
+        }
+        if wasWaiting {
+            entry.finish(.failure(CancellationError()))
+        } else {
+            entry.cancel()
+        }
+    }
+
+    func beganWriting(_ entry: Entry) {
+        state.withLock { Self.clearRepeatSlot(for: entry, in: &$0) }
+    }
+
+    func finish(_ entry: Entry, outcome: Result<Void, Error>) {
+        state.withLock {
+            Self.clearRepeatSlot(for: entry, in: &$0)
+            $0.active = nil
+        }
+        entry.finish(outcome)
+    }
+
+    private static func clearRepeatSlot(for entry: Entry, in state: inout State) {
+        // Once a repeat starts writing, a newer tick can own this hold's pending slot.
+        if let hold = entry.hold, state.pendingRepeats[hold.id] == entry.sequence {
+            state.pendingRepeats[hold.id] = nil
+        }
+    }
+
+    func setScope(_ scope: Scope?, cancellingActive: Bool = false, except: Entry? = nil) {
+        let (waiting, active) = state.withLock { state -> ([Entry], Entry?) in
+            guard state.scope != scope || cancellingActive else { return ([], nil) }
+            state.scope = scope
+            let waiting = state.waiting
+            state.waiting.removeAll()
+            state.pendingRepeats.removeAll()
+            return (
+                waiting, cancellingActive && state.active?.sequence != except?.sequence ? state.active : nil
+            )
+        }
+        for entry in waiting { entry.finish(.failure(CancellationError())) }
+        active?.cancel()
+    }
+}
