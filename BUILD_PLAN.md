@@ -45,6 +45,12 @@ The competitive position stays the same: no ad, account, subscription or cloud h
 
 **Acceptance:** [HR-059](docs/HR-059-REAL-REMOTE-DEMO.md).
 
+### HR-065 — Tidy More Controls
+
+- [x] Favorite Apps first; phone-order keypad; loading limited to its own section.
+
+**Acceptance:** [HR-065](docs/HR-065-MORE-CONTROLS.md).
+
 ## Samsung App Store 1.0 cycle
 
 ### App Review response (October 30 rejection)

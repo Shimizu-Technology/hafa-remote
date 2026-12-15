@@ -16,6 +16,16 @@ final class HafaRemoteConvenienceUITests: XCTestCase {
             button.tap()
             assertTrace("command:\(command)", in: app)
         }
+        // Phone keypad order: 1-2-3 across the top, 0 centered under 8.
+        let one = app.buttons["convenience-digit1"]
+        let three = app.buttons["convenience-digit3"]
+        let eight = app.buttons["convenience-digit8"]
+        let zero = app.buttons["convenience-digit0"]
+        reveal(zero, in: app)
+        XCTAssertLessThan(one.frame.midX, three.frame.midX)
+        XCTAssertEqual(one.frame.midY, three.frame.midY, accuracy: 2)
+        XCTAssertGreaterThan(zero.frame.minY, eight.frame.maxY)
+        XCTAssertEqual(zero.frame.midX, eight.frame.midX, accuracy: 2)
         let appButton = app.buttons["availableApp-Synthetic Video"]
         reveal(appButton, in: app)
         XCTAssertGreaterThanOrEqual(appButton.frame.height, 44)
@@ -79,7 +89,8 @@ final class HafaRemoteConvenienceUITests: XCTestCase {
         reveal(save, in: app)
         save.tap()
         XCTAssertEqual(app.staticTexts["convenienceFixtureTrace"].label, "request:apps")
-        reveal(app.buttons["favoriteApp-Synthetic Video"], in: app)
+        // Favorites lead More Controls, above the full list the star was tapped in.
+        reveal(app.buttons["favoriteApp-Synthetic Video"], in: app, direction: .down)
         backToRemote(app)
         app.buttons["switchConvenienceFixtureTV"].tap()
         XCTAssertTrue(app.staticTexts["Synthetic Samsung B"].waitForExistence(timeout: 3))
