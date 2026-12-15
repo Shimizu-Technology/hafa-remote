@@ -22,6 +22,8 @@ struct RemoteConveniencesView: View {
     /// The request in flight, so only its own section shows progress and the rest stays usable.
     @State private var pendingRequest: PendingRequest?
     @State private var commandJob: Task<Void, Never>?
+    /// Bumped by `cancel()`; every queued key checks it, so cancelling stops the whole queue.
+    @State private var commandGeneration = 0
     @State private var message: String?
     @State private var currentApp: TVAppShortcut?
     @State private var appName = ""
@@ -74,6 +76,7 @@ struct RemoteConveniencesView: View {
                         ForEach(inputs) { input in
                             Button(input.name) { perform(.selectInput(input)) }
                                 .frame(minHeight: 44)
+                                .disabled(job != nil)
                                 .accessibilityIdentifier("convenienceInput-\(input.value)")
                                 .listRowBackground(HafaTheme.surface)
                         }
@@ -166,6 +169,7 @@ struct RemoteConveniencesView: View {
                             set: { perform(.setKeyboardEnabled($0)) }
                         )
                     )
+                    .disabled(job != nil)
                     .accessibilityIdentifier("remoteKeyboardPreference")
                     .listRowBackground(HafaTheme.surface)
                 } footer: {
@@ -193,6 +197,11 @@ struct RemoteConveniencesView: View {
         .navigationTitle("More Controls")
         .tint(HafaTheme.accent)
         .task(id: context.stableDeviceKey) {
+            // A different TV never inherits the previous one's lists, results or queued keys.
+            cancel()
+            apps = []
+            inputs = []
+            message = nil
             if isConnected
                 && (context.brand == .samsung
                     || (capabilities.contains(.favoriteApps) && context.brand == .sony))
@@ -302,9 +311,12 @@ struct RemoteConveniencesView: View {
     private func sendCommand(_ command: RemoteCommand) {
         guard isConnected, scenePhase == .active else { return }
         let previous = commandJob
+        let queuedGeneration = commandGeneration
         commandJob = Task { @MainActor in
             await previous?.value
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, commandGeneration == queuedGeneration, isConnected,
+                scenePhase == .active
+            else { return }
             await send(command)
         }
     }
@@ -370,6 +382,7 @@ struct RemoteConveniencesView: View {
         job?.cancel()
         job = nil
         pendingRequest = nil
+        commandGeneration += 1
         commandJob?.cancel()
         commandJob = nil
         currentApp = nil
