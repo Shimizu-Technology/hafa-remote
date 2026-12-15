@@ -272,18 +272,33 @@ final class HafaRemoteConvenienceUITests: XCTestCase {
     }
 
     private enum Direction { case up, down }
+    /// Asks for hittability only once the element is fully between the bar and the screen bottom:
+    /// XCTest throws ("activation point invalid") for an element scrolled under the bar.
+    @MainActor private func isOnScreen(_ element: XCUIElement, in app: XCUIApplication) -> Bool {
+        guard element.exists else { return false }
+        let frame = element.frame
+        guard !frame.isEmpty else { return false }
+        let top =
+            app.navigationBars.firstMatch.exists ? app.navigationBars.firstMatch.frame.maxY : app.frame.minY
+        return frame.minY >= top && frame.maxY <= app.frame.maxY
+    }
     @MainActor private func reveal(
         _ element: XCUIElement, in app: XCUIApplication, direction: Direction = .up
     ) {
-        for _ in 0..<12 where !element.isHittable {
-            panGutter(in: app, upward: direction == .up)
+        for _ in 0..<12 where !isOnScreen(element, in: app) {
+            // Once the element exists, scroll toward it rather than in the starting direction.
+            let upward = element.exists ? element.frame.midY > app.frame.midY : direction == .up
+            panGutter(in: app, upward: upward)
         }
         XCTAssertTrue(element.waitForExistence(timeout: 5))
         // Scrolling settles asynchronously on loaded hosted runners. If the element is still not
-        // hittable, nudge it toward the middle of the screen and wait again.
+        // on screen and hittable, nudge it toward the middle of the screen and wait again.
         for _ in 0..<3 {
-            let hittable = expectation(for: NSPredicate(format: "hittable == true"), evaluatedWith: element)
-            if XCTWaiter.wait(for: [hittable], timeout: 5) == .completed { return }
+            let deadline = Date().addingTimeInterval(5)
+            while Date() < deadline {
+                if isOnScreen(element, in: app), element.isHittable { return }
+                RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+            }
             panGutter(in: app, upward: element.frame.midY > app.frame.midY)
         }
         XCTFail("\(element.identifier) never became hittable after scrolling settled")
