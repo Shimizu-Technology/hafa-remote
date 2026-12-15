@@ -6,6 +6,7 @@ enum TVConvenienceError: LocalizedError, Equatable, Sendable {
     case invalidResponse
     case busy
     case timedOut
+    case requestExpired
     case textFieldNotFocused
     case wrongTV
 
@@ -16,6 +17,7 @@ enum TVConvenienceError: LocalizedError, Equatable, Sendable {
         case .busy: "A request is already in progress. Try again shortly."
         case .timedOut:
             "The TV did not provide this feature in time. Other remote controls are still available."
+        case .requestExpired: "This request expired before it could be sent. Try again."
         case .textFieldNotFocused:
             "Focus a text field on the TV, then try again. If its keyboard cannot open, turn remote keyboard support off."
         case .wrongTV: "This shortcut belongs to another TV. Choose a shortcut for the selected TV."

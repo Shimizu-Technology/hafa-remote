@@ -1087,9 +1087,15 @@ private actor DiagnosticRetryDriver: RemoteSessionDriving {
             throw SamsungConnectionError.notConnected
         }
     }
-    func convenience(_ request: TVConvenienceRequest) async throws -> TVConvenienceResponse {
-        await gate.wait()
-        throw SamsungConnectionError.notConnected
+    func convenience(_ request: TVConvenienceRequest, scheduleWrite: @escaping TVConvenienceWriteScheduler)
+        async throws -> TVConvenienceResponse
+    {
+        // The query case exercises failure of its outbound catalog frame.
+        try await scheduleWrite(request == .apps ? .catalogFrame : .mutation) { [gate] in
+            try RemoteCommandWriteContext.check()
+            await gate.wait()
+            throw SamsungConnectionError.notConnected
+        }
     }
     func forget(addressText: String) {}
     func disconnect() {}

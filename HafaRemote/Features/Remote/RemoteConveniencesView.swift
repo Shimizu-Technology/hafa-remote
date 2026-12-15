@@ -338,9 +338,9 @@ struct RemoteSwipeControl: View {
     @Environment(\.scenePhase) private var scenePhase
     let isEnabled: Bool
     let action: @MainActor @Sendable (RemoteCommand) async -> Void
+    var submitCommand: RemoteControlInput? = nil
     @State private var commandTask: Task<Void, Never>?
-    /// Bumped by `stop()`; every queued move checks it, so stopping cancels the whole queue.
-    @State private var generation = 0
+    @State private var lifetime = RemoteInputLifetime(coalescesRepeats: false)
     @State private var dragProgress = RemoteSwipeProgress()
     /// True for the whole life of one touch, and reset by SwiftUI even when the system cancels it.
     @GestureState private var isTouching = false
@@ -431,18 +431,22 @@ struct RemoteSwipeControl: View {
     private func send(_ command: RemoteCommand) {
         guard isEnabled, scenePhase == .active else { return }
         stepCount += 1
+        if let submitCommand {
+            submitCommand(command, lifetime)
+            return
+        }
         let previous = commandTask
-        let queuedGeneration = generation
+        let queuedLifetime = lifetime
         commandTask = Task { @MainActor in
             await previous?.value
-            guard !Task.isCancelled, generation == queuedGeneration else { return }
+            guard !Task.isCancelled, queuedLifetime.isActive else { return }
             await action(command)
         }
     }
 
     private func stop() {
-        generation += 1
-        commandTask?.cancel()
+        lifetime.release()
+        lifetime = RemoteInputLifetime(coalescesRepeats: false)
         commandTask = nil
         dragProgress = RemoteSwipeProgress()
         if isTouching { ignoresCurrentTouch = true }

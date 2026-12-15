@@ -355,20 +355,24 @@ actor SonyTLSChannel: SonyTLSChanneling {
         if let ownership { try validateOwnership(ownership) }
         guard let connection else { throw SonyTLSChannelError.connectionClosed }
         let framed = try SonyProtobuf.framed(message)
+        let result = RemoteSessionTimeoutRace<Void>()
         try await withTaskCancellationHandler {
+            try Task.checkCancellation()
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                result.install(continuation)
                 connection.send(
                     content: framed,
                     completion: .contentProcessed { error in
                         if let error {
-                            continuation.resume(throwing: error)
+                            result.resolve(.failure(error))
                         } else {
-                            continuation.resume()
+                            result.resolve(.success(()))
                         }
                     })
             }
         } onCancel: {
             connection.cancel()
+            result.resolve(.failure(CancellationError()))
         }
         try Task.checkCancellation()
         if let ownership { try validateOwnership(ownership) }

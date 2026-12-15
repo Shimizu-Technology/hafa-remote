@@ -9,7 +9,10 @@ enum RemoteControlShape {
     case bare
 }
 
+typealias RemoteControlInput = @MainActor @Sendable (RemoteCommand, RemoteInputLifetime?) -> Void
+
 struct RemoteControlButton: View {
+    @Environment(\.scenePhase) private var scenePhase
     let command: RemoteCommand
     let systemImage: String
     let accessibilityLabel: String
@@ -23,7 +26,7 @@ struct RemoteControlButton: View {
     var shape: RemoteControlShape = .roundedRectangle
     /// Stretches the target to the full width it is offered, as each half of the volume rocker does.
     var fillsWidth = false
-    let action: @MainActor @Sendable (RemoteCommand) async -> Void
+    let action: RemoteControlInput
 
     @State private var repeatFeedback = RemoteRepeatFeedback()
 
@@ -45,23 +48,31 @@ struct RemoteControlButton: View {
         }
         .buttonStyle(
             RemoteControlButtonStyle(role: role, isPrimary: isPrimary, shape: shape) { pressed in
-                repeatFeedback.pressChanged(pressed)
+                if canRepeat, !pressed || (isEnabled && scenePhase == .active) {
+                    repeatFeedback.pressChanged(pressed)
+                }
             }
         )
-        .buttonRepeatBehavior(repeatsWhileHeld && command.supportsRepeat ? .enabled : .disabled)
+        .buttonRepeatBehavior(canRepeat ? .enabled : .disabled)
+        .onChange(of: isEnabled) { _, enabled in if !enabled { repeatFeedback.invalidatePress() } }
+        .onChange(of: scenePhase) { _, phase in if phase != .active { repeatFeedback.invalidatePress() } }
+        .onDisappear { repeatFeedback.resetPress() }
         .disabled(!isEnabled)
         .accessibilityLabel(accessibilityLabel)
         .accessibilityHint(accessibilityHint)
         .accessibilityIdentifier("remote-\(command.rawValue)")
+        .accessibilityAction { sendOnce(isAccessibilityActivation: true) }
         .sensoryFeedback(.selection, trigger: repeatFeedback.ticks)
     }
 
-    private func sendOnce() {
-        guard isEnabled else { return }
-        if repeatsWhileHeld { repeatFeedback.recordSend() }
-        Task { @MainActor in
-            await action(command)
-        }
+    private var canRepeat: Bool { repeatsWhileHeld && command.supportsRepeat }
+
+    private func sendOnce(isAccessibilityActivation: Bool = false) {
+        guard isEnabled, scenePhase == .active else { return }
+        let hold =
+            canRepeat ? repeatFeedback.activation(isAccessibilityActivation: isAccessibilityActivation) : nil
+        guard hold?.isActive != false else { return }
+        action(command, hold)
     }
 }
 
@@ -126,17 +137,41 @@ struct RemoteControlButtonStyle: ButtonStyle {
 /// first step already played the touch-down tap, and a new press starts over.
 struct RemoteRepeatFeedback {
     private(set) var ticks = 0
-    private var isPressed = false
-    private var sendsInPress = 0
+    private var hold: RemoteInputLifetime?
+    private var hasActivated = false
 
     mutating func pressChanged(_ pressed: Bool) {
-        if pressed { sendsInPress = 0 }
-        isPressed = pressed
+        if pressed {
+            if hold?.isActive != true {
+                hold = RemoteInputLifetime()
+                hasActivated = false
+            }
+        } else {
+            resetPress()
+        }
     }
 
-    mutating func recordSend() {
-        if isPressed, sendsInPress > 0 { ticks += 1 }
-        sendsInPress += 1
+    func invalidatePress() {
+        hold?.release()
+    }
+
+    mutating func resetPress() {
+        invalidatePress()
+        hold = nil
+        hasActivated = false
+    }
+
+    /// The first native activation is a tap. VoiceOver also uses this path without a press.
+    mutating func activation(isAccessibilityActivation: Bool = false) -> RemoteInputLifetime? {
+        guard !isAccessibilityActivation, let hold else { return nil }
+        // Keep an invalidated owner until SwiftUI reports the end of this physical press.
+        guard hold.isActive else { return hold }
+        if !hasActivated {
+            hasActivated = true
+            return nil
+        }
+        ticks += 1
+        return hold
     }
 }
 
@@ -159,8 +194,9 @@ extension View {
 /// Each direction owns a quarter of the ring, so a thumb that lands anywhere in that wedge
 /// moves focus that way; the hit areas never overlap the center target.
 struct DirectionPad: View {
+    @Environment(\.scenePhase) private var scenePhase
     let isEnabled: Bool
-    let action: @MainActor @Sendable (RemoteCommand) async -> Void
+    let action: RemoteControlInput
 
     /// One counter per wedge, so overlapping presses keep their own repeat ticks.
     @State private var repeatFeedback: [DirectionPadSector: RemoteRepeatFeedback] = [:]
@@ -209,6 +245,19 @@ struct DirectionPad: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Navigation controls")
         .accessibilityIdentifier("remoteNavigationGroup")
+        .onChange(of: isEnabled) { _, enabled in if !enabled { invalidatePresses() } }
+        .onChange(of: scenePhase) { _, phase in if phase != .active { invalidatePresses() } }
+        .onDisappear {
+            for sector in DirectionPadSector.allCases {
+                repeatFeedback[sector]?.resetPress()
+            }
+        }
+    }
+
+    private func invalidatePresses() {
+        for sector in DirectionPadSector.allCases {
+            repeatFeedback[sector]?.invalidatePress()
+        }
     }
 
     /// Each wedge is laid out in its own bounding box, so its accessibility frame and center
@@ -216,11 +265,7 @@ struct DirectionPad: View {
     private func sectorButton(_ sector: DirectionPadSector, padSize: CGSize, box: CGRect) -> some View {
         let symbolCenter = sector.symbolCenter(in: padSize, innerRatio: Self.centerRatio)
         return Button {
-            guard isEnabled else { return }
-            repeatFeedback[sector, default: RemoteRepeatFeedback()].recordSend()
-            Task { @MainActor in
-                await action(sector.command)
-            }
+            send(sector)
         } label: {
             Image(systemName: sector.systemImage)
                 .font(.title2.weight(.semibold))
@@ -233,7 +278,9 @@ struct DirectionPad: View {
                 wedge: DirectionPadSectorShape(
                     sector: sector, innerRatio: Self.centerRatio, padSize: padSize, origin: box.origin)
             ) { pressed in
-                repeatFeedback[sector, default: RemoteRepeatFeedback()].pressChanged(pressed)
+                if !pressed || (isEnabled && scenePhase == .active) {
+                    repeatFeedback[sector, default: RemoteRepeatFeedback()].pressChanged(pressed)
+                }
             }
         )
         .buttonRepeatBehavior(.enabled)
@@ -242,6 +289,15 @@ struct DirectionPad: View {
         .accessibilityHint(sector.accessibilityHint)
         .accessibilityIdentifier("remote-\(sector.command.rawValue)")
         .accessibilitySortPriority(sector.sortPriority)
+        .accessibilityAction { send(sector, isAccessibilityActivation: true) }
+    }
+
+    private func send(_ sector: DirectionPadSector, isAccessibilityActivation: Bool = false) {
+        guard isEnabled, scenePhase == .active else { return }
+        let hold = repeatFeedback[sector, default: RemoteRepeatFeedback()]
+            .activation(isAccessibilityActivation: isAccessibilityActivation)
+        guard hold?.isActive != false else { return }
+        action(sector.command, hold)
     }
 }
 

@@ -161,12 +161,13 @@ actor SonyPairingCoordinator: SonyPairingCoordinating {
         let invalidatesFocus =
             [.navigation, .powerOff, .powerOn, .sourceMenu, .channels, .guide, .numberPad].contains(
                 command.requiredCapability)
+        let ownership = channelOwnership
+        let message = try SonyRemoteProtocolCodec.command(command)
+        try RemoteCommandWriteContext.check()
         if invalidatesFocus { imeFocus.clear() }
         defer {
             if invalidatesFocus, sessionGeneration == generation { imeFocus.clear() }
         }
-        let ownership = channelOwnership
-        let message = try SonyRemoteProtocolCodec.command(command)
         try await controlChannel.send(message, ownership: ownership)
         try requireAttempt(generation)
     }
@@ -190,8 +191,9 @@ actor SonyPairingCoordinator: SonyPairingCoordinating {
         let counters = try imeFocus.snapshot()
         let message = try SonyConvenienceCodec.text(
             input, imeCounter: counters.ime, fieldCounter: counters.field)
-        imeFocus.clear()
         let ownership = channelOwnership
+        try RemoteCommandWriteContext.check()
+        imeFocus.clear()
         try await controlChannel.send(message, ownership: ownership)
         try requireAttempt(generation)
     }
@@ -250,6 +252,7 @@ actor SonyPairingCoordinator: SonyPairingCoordinating {
         try Task.checkCancellation()
         guard sessionGeneration == generation, isRemoteSessionAlive else { throw CancellationError() }
         let ownership = channelOwnership
+        try RemoteCommandWriteContext.check()
         if invalidatesFocus { imeFocus.clear() }
         defer {
             if invalidatesFocus, sessionGeneration == generation { imeFocus.clear() }

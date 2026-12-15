@@ -29,6 +29,48 @@ final class HafaRemoteConvenienceUITests: XCTestCase {
     }
 
     @MainActor
+    func testPadAndVolumeHoldReleaseDropUnsentRepeats() throws {
+        let app = launch(
+            extra: [
+                "-convenience-hold-trace", "-convenience-visible-trace", "-remoteUsesSwipeNavigation", "NO",
+            ])
+        let select = app.buttons["remote-select"]
+        let finishWrite = app.buttons["finishFixtureWrite"]
+        let up = app.buttons["remote-up"]
+        reveal(up, in: app)
+        up.press(forDuration: 1.2)
+        // Select is a FIFO marker after every Up already admitted by the released press.
+        reveal(select, in: app, direction: .down)
+        select.tap()
+        let trace = app.staticTexts["convenienceFixtureTrace"]
+        let repeatObserved = expectation(
+            for: NSPredicate(format: "label BEGINSWITH %@ AND label ENDSWITH %@", "up,up", ",select"),
+            evaluatedWith: trace)
+        XCTAssertEqual(XCTWaiter.wait(for: [repeatObserved], timeout: 5), .completed)
+        let committedUp = trace.label
+
+        var expected = committedUp
+        for key in ["down", "volumeUp"] {
+            let button = app.buttons["remote-\(key)"]
+            reveal(button, in: app)
+            XCTAssertTrue(button.isHittable)
+            button.press(forDuration: 1.2)
+            expected += ",\(key)"
+            assertTrace(expected, in: app)
+            // The fixture freezes command age and records repeat admission while the first write is parked.
+            let admitted = try XCTUnwrap(finishWrite.value as? String)
+            XCTAssertTrue(
+                admitted.split(separator: ",").contains(Substring(key)), "No \(key) repeat was admitted")
+            finishWrite.tap()
+            reveal(select, in: app, direction: .down)
+            select.tap()
+            expected += ",select"
+            assertTrace(expected, in: app)
+        }
+        attach(app, name: "Samsung-pad-and-volume-hold-release")
+    }
+
+    @MainActor
     func testSamsungFavoritesStayWithTheirTVAndStarDoesNotLaunch() {
         let app = launch()
         openMore(app)

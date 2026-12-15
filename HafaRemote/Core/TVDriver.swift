@@ -545,6 +545,16 @@ typealias SamsungMACAddress = TVMACAddress
 typealias SamsungMACAddressError = TVMACAddressError
 typealias PairedSamsungTV = ConnectedTV
 
+typealias TVConvenienceWrite = @Sendable () async throws -> TVConvenienceResponse
+enum TVConvenienceWriteKind: Sendable {
+    case catalogFrame
+    case mutation
+}
+
+typealias TVConvenienceWriteScheduler =
+    @Sendable (TVConvenienceWriteKind, @escaping TVConvenienceWrite) async throws
+    -> TVConvenienceResponse
+
 /// The command boundary between product features and a television-specific protocol.
 protocol TVDriver: Sendable {
     /// Whether cancelling an in-flight write can close this driver's active transport.
@@ -566,6 +576,10 @@ protocol TVDriver: Sendable {
 
     func convenience(_ request: TVConvenienceRequest) async throws -> TVConvenienceResponse
 
+    /// Runs outbound mutations in the session FIFO and keeps optional response waits outside it.
+    func convenience(_ request: TVConvenienceRequest, scheduleWrite: @escaping TVConvenienceWriteScheduler)
+        async throws -> TVConvenienceResponse
+
     /// Ends the active connection and releases its network resources.
     func disconnect() async
 }
@@ -575,6 +589,15 @@ extension TVDriver {
 
     func convenience(_ request: TVConvenienceRequest) async throws -> TVConvenienceResponse {
         throw TVConvenienceError.unavailable
+    }
+
+    func convenience(_ request: TVConvenienceRequest, scheduleWrite: @escaping TVConvenienceWriteScheduler)
+        async throws -> TVConvenienceResponse
+    {
+        if request.changesTVState {
+            return try await scheduleWrite(.mutation) { try await self.convenience(request) }
+        }
+        return try await convenience(request)
     }
 
     func sessionObservation() async throws -> TVSessionObservation? { nil }

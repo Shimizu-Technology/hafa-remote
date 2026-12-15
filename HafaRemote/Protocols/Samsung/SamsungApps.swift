@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 enum SamsungAppCodec {
     static func request() throws -> URLSessionWebSocketTask.Message {
@@ -62,24 +63,32 @@ enum SamsungAppCodec {
     }
 }
 
-/// One bounded query at a time. A failed query closes app discovery until a new socket.
+/// One bounded query at a time. Failures after a write can leave an uncorrelated reply in flight.
 actor SamsungAppListQuery {
+    typealias StartWrite = @Sendable () throws -> Void
+    typealias Send = @Sendable (@escaping StartWrite) async throws -> Void
     private var continuation: CheckedContinuation<[TVAppShortcut], Error>?
     private var requestID: UUID?
     private var timeoutTask: Task<Void, Never>?
     private var sendTask: Task<Void, Never>?
+    private var writeState: OSAllocatedUnfairLock<WriteState>?
     private var acceptsQueries = true
     private var successfulCatalog: [TVAppShortcut]?
 
+    // Cancellation and the socket write claim must agree on whether a reply can still arrive.
+    private enum WriteState: Sendable {
+        case pending, started, finished
+    }
+
     func catalogForLaunch(
-        timeout: Duration = .seconds(3), send: @escaping @Sendable () async throws -> Void
+        timeout: Duration = .seconds(3), send: @escaping Send
     ) async throws -> [TVAppShortcut] {
         try Task.checkCancellation()
         if let successfulCatalog { return successfulCatalog }
         return try await query(timeout: timeout, send: send)
     }
 
-    func query(timeout: Duration = .seconds(3), send: @escaping @Sendable () async throws -> Void)
+    func query(timeout: Duration = .seconds(3), send: @escaping Send)
         async throws -> [TVAppShortcut]
     {
         try Task.checkCancellation()
@@ -90,23 +99,43 @@ actor SamsungAppListQuery {
             try await withCheckedThrowingContinuation { continuation in
                 self.continuation = continuation
                 requestID = id
-                timeoutTask = Task { [weak self] in
-                    do {
-                        try await Task.sleep(for: timeout)
-                        await self?.finish(id: id, result: .failure(TVConvenienceError.timedOut))
-                    } catch {}
-                }
+                let writeState = OSAllocatedUnfairLock(initialState: WriteState.pending)
+                self.writeState = writeState
                 sendTask = Task { [weak self] in
-                    do { try await send() } catch { await self?.finish(id: id, result: .failure(error)) }
+                    do {
+                        try await send {
+                            try writeState.withLock {
+                                guard $0 == .pending else { throw CancellationError() }
+                                $0 = .started
+                            }
+                        }
+                        await self?.startResponseDeadline(id: id, timeout: timeout)
+                    } catch {
+                        await self?.finish(id: id, result: .failure(error))
+                    }
                 }
             }
         } onCancel: {
             Task { await self.finish(id: id, result: .failure(CancellationError())) }
         }
     }
+    private func startResponseDeadline(id: UUID, timeout: Duration) {
+        guard requestID == id else { return }
+        timeoutTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: timeout)
+                await self?.finish(id: id, result: .failure(TVConvenienceError.timedOut))
+            } catch {}
+        }
+    }
+
     func receive(_ result: Result<[TVAppShortcut], Error>) {
         guard let requestID else { return }
-        finish(id: requestID, result: result)
+        if case .failure(let error) = result, error is SamsungConnectionError {
+            finish(id: requestID, result: result)
+        } else if writeState?.withLock({ $0 == .started }) == true {
+            finish(id: requestID, result: result)
+        }
     }
     func reset() {
         if let requestID { finish(id: requestID, result: .failure(CancellationError())) }
@@ -117,11 +146,17 @@ actor SamsungAppListQuery {
         guard requestID == id, let continuation else { return }
         self.continuation = nil
         requestID = nil
+        let writeStarted = writeState?.withLock { state in
+            let started = state == .started
+            state = .finished
+            return started
+        }
+        writeState = nil
         timeoutTask?.cancel()
-        sendTask?.cancel()
+        if case .failure = result { sendTask?.cancel() }
         timeoutTask = nil
         sendTask = nil
-        if case .failure = result { acceptsQueries = false }
+        if writeStarted == true, case .failure = result { acceptsQueries = false }
         if case .success(let apps) = result { successfulCatalog = apps }
         continuation.resume(with: result)
     }

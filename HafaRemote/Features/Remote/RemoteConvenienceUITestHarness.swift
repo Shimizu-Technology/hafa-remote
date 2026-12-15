@@ -11,6 +11,8 @@
         private let preferences: TVConveniencePreferences
         private let brand: TVBrand
         private let negotiated: Bool
+        private let driver: ConvenienceUIFixtureDriver
+        private let tracesHolds: Bool
         @State private var selectedIdentity = "synthetic-ui-a"
 
         init() {
@@ -24,12 +26,20 @@
             let probe = ConvenienceUIProbe()
             let television = ConvenienceUIFixtureDriver.television(
                 brand: brand, identity: "synthetic-ui-a", negotiated: negotiated)
+            tracesHolds = arguments.contains("-convenience-hold-trace")
+            let holdTime: ContinuousClock.Instant? = tracesHolds ? .now : nil
             let driver = ConvenienceUIFixtureDriver(
-                brand: brand, negotiated: negotiated, television: television, probe: probe)
+                brand: brand, negotiated: negotiated, television: television, probe: probe,
+                tracesHolds: tracesHolds)
+            self.driver = driver
+            let clock: any RemoteSessionClock =
+                tracesHolds ? HoldFixtureClock() : ContinuousRemoteSessionClock()
             _probe = State(initialValue: probe)
             _session = State(
                 initialValue: RemoteSessionStore(
-                    controller: RemoteSessionController(driver: driver, initialState: .connected(television)),
+                    controller: RemoteSessionController(
+                        driver: driver, clock: clock, initialState: .connected(television),
+                        commandNow: { holdTime ?? .now }),
                     initialState: .connected(television)))
             let suite = "com.shimizutechnology.hafaremote.synthetic-convenience-ui"
             guard let defaults = UserDefaults(suiteName: suite) else {
@@ -48,6 +58,7 @@
         var body: some View {
             NavigationStack {
                 if let television = session.connectedTV {
+                    let writeScope = session.writeScope
                     RemoteControlView(
                         tvName:
                             "Synthetic \(brand.displayName) \(television.reportedDeviceID == "synthetic-ui-a" ? "A" : "B")",
@@ -62,6 +73,13 @@
                         ) { request in
                             try await session.convenience(
                                 request, expectedDeviceKey: television.stableDeviceKey)
+                        },
+                        inputConnectionID: writeScope?.connectionID,
+                        submitCommand: { command, lifetime in
+                            let admitted = session.submitInput(command, lifetime: lifetime, scope: writeScope)
+                            if tracesHolds, admitted, lifetime?.repeatID != nil {
+                                probe.admittedRepeats.insert(command.rawValue)
+                            }
                         },
                         action: { command in
                             try? await session.send(command, expectedDeviceKey: television.stableDeviceKey)
@@ -109,6 +127,11 @@
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
+                if tracesHolds {
+                    Button("Finish Fixture Write") { Task { await driver.finishParkedWrite() } }
+                        .accessibilityIdentifier("finishFixtureWrite")
+                        .accessibilityValue(probe.admittedRepeats.sorted().joined(separator: ","))
+                }
                 if ProcessInfo.processInfo.arguments.contains("-convenience-visible-trace") {
                     // An opaque, bounded DEBUG witness stays in the AX tree without covering controls.
                     Text(probe.lastEvent)
@@ -128,8 +151,16 @@
         }
     }
 
+    private struct HoldFixtureClock: RemoteSessionClock {
+        func sleep(for duration: Duration) async throws {
+            // Waits for cancellation so the runner can explicitly release the fake write.
+            try await Task.sleep(for: .seconds(60))
+        }
+    }
+
     @MainActor @Observable final class ConvenienceUIProbe {
         var lastEvent = "none"
+        var admittedRepeats: Set<String> = []
     }
 
     actor ConvenienceUIFixtureDriver: RemoteSessionDriving {
@@ -137,11 +168,20 @@
         let negotiated: Bool
         let probe: ConvenienceUIProbe
         private var television: ConnectedTV
-        init(brand: TVBrand, negotiated: Bool, television: ConnectedTV, probe: ConvenienceUIProbe) {
+        private let tracesHolds: Bool
+        private var commands: [RemoteCommand] = []
+        private var didPark: Set<RemoteCommand> = []
+        private var parkedWrite: CheckedContinuation<Void, Never>?
+
+        init(
+            brand: TVBrand, negotiated: Bool, television: ConnectedTV, probe: ConvenienceUIProbe,
+            tracesHolds: Bool
+        ) {
             self.brand = brand
             self.negotiated = negotiated
             self.television = television
             self.probe = probe
+            self.tracesHolds = tracesHolds
         }
         nonisolated static func television(brand: TVBrand, identity: String, negotiated: Bool) -> ConnectedTV
         {
@@ -170,8 +210,27 @@
                 negotiated: negotiated)
             return television
         }
-        func send(_ command: RemoteCommand) async {
-            await record("command:\(command.rawValue)")
+        func send(_ command: RemoteCommand) async throws {
+            try RemoteCommandWriteContext.check()
+            guard tracesHolds else {
+                await record("command:\(command.rawValue)")
+                return
+            }
+            commands.append(command)
+            let trace = commands.map(\.rawValue).joined(separator: ",")
+            if [.down, .volumeUp].contains(command), didPark.insert(command).inserted {
+                await withCheckedContinuation { continuation in
+                    parkedWrite = continuation
+                    Task { await record(trace) }
+                }
+            } else {
+                await record(trace)
+            }
+        }
+
+        func finishParkedWrite() {
+            parkedWrite?.resume()
+            parkedWrite = nil
         }
         func sendText(_ input: RemoteTextInput) async throws {
             await record("text:characters:\(input.value.count)")
@@ -226,7 +285,7 @@
                 stableDeviceKey: television.stableDeviceKey, powerState: .on,
                 protocolReportedCapabilities: television.capabilities)
         }
-        func disconnect() {}
+        func disconnect() { finishParkedWrite() }
         func forget(addressText: String) {}
         private func record(_ event: String) async { await MainActor.run { probe.lastEvent = event } }
     }

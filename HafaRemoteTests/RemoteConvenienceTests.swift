@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import os
 
 @testable import HafaRemote
 
@@ -187,6 +188,44 @@ struct RemoteConvenienceTests {
         _ = await stale.result
         #expect(await coordinator.syntheticKeyboardStateForTesting().features == 615)
         try await coordinator.checkConnection()
+        await coordinator.disconnect()
+    }
+
+    @Test(
+        "Sony checks command, text and convenience writes before sending or changing IME state",
+        arguments: ["navigation", "text", "launch", "keyboard"])
+    func sonyPreWriteDropPreservesFocus(operation: String) async throws {
+        let channel = ConvenienceSonyChannel()
+        let coordinator = SonyPairingCoordinator(controlChannel: channel, keyboardPreference: { _ in true })
+        try await coordinator.installSyntheticSessionForTesting(
+            syntheticSony("synthetic-focus"), reportedFeatures: 615)
+        await channel.setBehavior(.succeed)
+        await coordinator.focusSyntheticFieldForTesting()
+        let write: () async throws -> Void = {
+            switch operation {
+            case "navigation": try await coordinator.send(.up)
+            case "text": try await coordinator.sendText(RemoteTextInput("Synthetic text"))
+            case "launch":
+                let app = try #require(TVAppShortcut.sonyConfiguredLinks.first)
+                _ = try await coordinator.convenience(.launch(app))
+            default: _ = try await coordinator.convenience(.setKeyboardEnabled(false))
+            }
+        }
+        let reject: @Sendable () throws -> Void = { throw RemoteSessionPreWriteDrop() }
+        await #expect(throws: RemoteSessionPreWriteDrop.self) {
+            try await RemoteCommandWriteContext.$authorize.withValue(reject, operation: write)
+        }
+        #expect(await channel.sentCount == 0)
+        let preserved = await coordinator.syntheticKeyboardStateForTesting()
+        #expect(preserved.enabled && preserved.hasFocus && preserved.features == 615)
+        try await coordinator.checkConnection()
+
+        let authorizations = OSAllocatedUnfairLock(initialState: 0)
+        let authorize: @Sendable () -> Void = { authorizations.withLock { $0 += 1 } }
+        try await RemoteCommandWriteContext.$authorize.withValue(authorize, operation: write)
+        #expect(authorizations.withLock { $0 } == 1)
+        #expect(await channel.sentCount == 1)
+        #expect(!(await coordinator.syntheticKeyboardStateForTesting().hasFocus))
         await coordinator.disconnect()
     }
 
@@ -392,23 +431,59 @@ struct RemoteConvenienceTests {
     }
 
     @Test("A held control ticks for its repeats; a new press starts over")
-    func repeatFeedbackTicks() {
+    func repeatFeedbackTicks() throws {
         var feedback = RemoteRepeatFeedback()
         feedback.pressChanged(true)
-        feedback.recordSend()
+        #expect(feedback.activation() == nil)
         #expect(feedback.ticks == 0)
-        feedback.recordSend()
-        feedback.recordSend()
+        let firstRepeat = feedback.activation()
+        let hold = try #require(firstRepeat)
+        #expect(feedback.activation() === hold)
         #expect(feedback.ticks == 2)
         feedback.pressChanged(false)
-        // Two quick separate taps: each is a new press, so neither ticks.
+        #expect(!hold.isActive)
+        // Taps that activate after finger lift have no repeat owner.
         feedback.pressChanged(true)
         feedback.pressChanged(false)
-        feedback.recordSend()
+        #expect(feedback.activation() == nil)
         feedback.pressChanged(true)
         feedback.pressChanged(false)
-        feedback.recordSend()
+        #expect(feedback.activation() == nil)
         #expect(feedback.ticks == 2)
+    }
+
+    @Test(
+        "An invalidated hold suppresses physical repeats and accepts VoiceOver taps",
+        arguments: [false, true])
+    func repeatFeedbackSurvivesInactiveScene(activatedBeforeInvalidation: Bool) throws {
+        var feedback = RemoteRepeatFeedback()
+        feedback.pressChanged(true)
+        if activatedBeforeInvalidation { #expect(feedback.activation() == nil) }
+        feedback.invalidatePress()
+        let invalidActivation = feedback.activation()
+        let invalid = try #require(invalidActivation)
+        #expect(!invalid.isActive)
+        #expect(feedback.activation() === invalid)
+        #expect(feedback.activation(isAccessibilityActivation: true) == nil)
+        #expect(feedback.activation() === invalid)
+        #expect(feedback.ticks == 0)
+
+        // SwiftUI can miss the release edge before a new press.
+        feedback.pressChanged(true)
+        #expect(feedback.activation() == nil)
+        let nextActivation = feedback.activation()
+        let freshRepeat = try #require(nextActivation)
+        #expect(freshRepeat !== invalid)
+        #expect(freshRepeat.isActive)
+        #expect(feedback.activation(isAccessibilityActivation: true) == nil)
+        #expect(feedback.ticks == 1)
+
+        feedback.resetPress()
+        #expect(!freshRepeat.isActive)
+        #expect(feedback.activation() == nil)
+        feedback.pressChanged(true)
+        #expect(feedback.activation() == nil)
+        #expect(feedback.activation()?.isActive == true)
     }
 
     @Test("A short flick still moves once, and runaway input is bounded")
@@ -485,17 +560,58 @@ struct RemoteConvenienceTests {
     func boundedSamsungQuery() async throws {
         let query = SamsungAppListQuery()
         do {
-            _ = try await query.query(timeout: .milliseconds(1), send: {})
+            _ = try await query.query(timeout: .milliseconds(1), send: { try $0() })
             Issue.record("Expected bounded app query timeout")
         } catch { #expect(error as? TVConvenienceError == .timedOut) }
         await query.receive(.success([]))
         do {
-            _ = try await query.query(send: {})
+            _ = try await query.query(send: { try $0() })
             Issue.record("A timed-out session must reject a new indistinguishable query")
         } catch { #expect(error as? TVConvenienceError == .unavailable) }
         await query.reset()
-        let apps = try await query.query(send: { await query.receive(.success([])) })
+        let apps = try await query.query(send: {
+            try $0()
+            await query.receive(.success([]))
+        })
         #expect(apps.isEmpty)
+    }
+
+    @Test("Samsung checks commands, text and app frames before calling socket send")
+    func samsungWriteBoundary() async throws {
+        let order = OSAllocatedUnfairLock(initialState: [String]())
+        let transport = SamsungCommandTransport { _, _ in order.withLock { $0.append("send") } }
+        let session = URLSession(configuration: .ephemeral)
+        let url = try #require(URL(string: "wss://192.0.2.10:8002/synthetic"))
+        let query = SamsungAppListQuery()
+        let app = try TVAppShortcut(
+            name: "Synthetic", target: .samsung(appID: "synthetic-app", deepLink: false))
+        _ = try await query.query {
+            try $0()
+            await query.receive(.success([app]))
+        }
+        await transport.installSocket(
+            session.webSocketTask(with: url), in: session, liveness: TVPeerLiveness { _ in }, appQuery: query)
+        let reject: @Sendable () throws -> Void = {
+            order.withLock { $0.append("drop") }
+            throw RemoteSessionPreWriteDrop()
+        }
+        await RemoteCommandWriteContext.$authorize.withValue(reject) {
+            await #expect(throws: RemoteSessionPreWriteDrop.self) { try await transport.send(.select) }
+            await #expect(throws: RemoteSessionPreWriteDrop.self) {
+                try await transport.sendText(RemoteTextInput("Synthetic text"))
+            }
+            await #expect(throws: RemoteSessionPreWriteDrop.self) {
+                try await transport.convenience(.launch(app))
+            }
+            await #expect(throws: RemoteSessionPreWriteDrop.self) { try await transport.convenience(.apps) }
+        }
+        #expect(order.withLock { $0 } == ["drop", "drop", "drop", "drop"])
+        let authorize: @Sendable () -> Void = { order.withLock { $0.append("begin") } }
+        try await RemoteCommandWriteContext.$authorize.withValue(authorize) {
+            try await transport.send(.select)
+        }
+        #expect(order.withLock { $0 } == ["drop", "drop", "drop", "drop", "begin", "send"])
+        await transport.disconnect()
     }
 
     @Test("Vizio inputs use returned values and a freshly supplied HASHVAL")
@@ -695,10 +811,14 @@ struct RemoteConvenienceTests {
         await driver.blockNextCommand()
         let command = Task { try await controller.send(.up, expectedDeviceKey: "samsung:synthetic-a") }
         await driver.waitUntilCommandBlocks()
+        let app = try TVAppShortcut(
+            name: "Synthetic", target: .samsung(appID: "synthetic-app", deepLink: true))
         let request = Task {
-            try await controller.convenience(.apps, expectedDeviceKey: "samsung:synthetic-a")
+            try await controller.convenience(.launch(app), expectedDeviceKey: "samsung:synthetic-a")
         }
-        await Task.yield()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while controller.waitingWriteCount == 0, ContinuousClock.now < deadline { await Task.yield() }
+        #expect(controller.waitingWriteCount == 1)
         await controller.connect(to: try target("synthetic-b"))
         _ = await command.result
         if case .success = await request.result { Issue.record("An old queued request must not execute") }
@@ -713,16 +833,41 @@ struct RemoteConvenienceTests {
         probe.reset()
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [VizioConvenienceHTTPProtocol.self]
+        let clientAddress = try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.10")
         let client = try VizioHTTPSClient(
-            address: PrivateIPv4Address(documentationAddressForTesting: "192.0.2.10"),
+            address: clientAddress,
             port: 7345,
             trustMode: .reconnect(expectedFingerprint: Data(repeating: 1, count: 32)),
             authToken: "synthetic-pairing-token",
             configuration: configuration
         )
         let input = try TVInputSource(value: "HDMI-1", name: "Synthetic Console")
-        #expect(try await client.convenience(.selectInput(input)) == .sent)
-        await client.disconnect()
+        let reject: @Sendable () throws -> Void = { throw RemoteSessionPreWriteDrop() }
+        await RemoteCommandWriteContext.$authorize.withValue(reject) {
+            await #expect(throws: RemoteSessionPreWriteDrop.self) { try await client.send(.select) }
+            #expect(probe.snapshot().isEmpty)
+            await #expect(throws: RemoteSessionPreWriteDrop.self) {
+                try await client.convenience(.selectInput(input))
+            }
+        }
+        #expect(probe.snapshot().map(\.httpMethod) == ["GET", "GET"])
+        probe.reset()
+        let tv = ConnectedTV(
+            brand: .vizio, reportedDeviceID: "synthetic-vizio-input", address: clientAddress,
+            modelName: "Synthetic Model", firmwareVersion: nil)
+        let start = ContinuousClock.now
+        let controller = RemoteSessionController(
+            driver: VizioInputSessionFixture(client: client), initialState: .connected(tv),
+            commandNow: {
+                let reads = probe.snapshot().filter { $0.httpMethod == "GET" }.count
+                // The two GETs take 3.1 seconds against the command age clock.
+                return start.advanced(by: .milliseconds(1_550 * reads))
+            })
+        let response = try await controller.convenience(
+            .selectInput(input), expectedDeviceKey: tv.stableDeviceKey)
+        #expect(response == .sent)
+        #expect(await controller.state == .connected(tv))
+        await controller.disconnect()
         let requests = probe.snapshot()
         #expect(requests.map(\.httpMethod) == ["GET", "GET", "PUT"])
         #expect(
@@ -862,6 +1007,21 @@ private actor ConvenienceTestDriver: RemoteSessionDriving {
     }
     func disconnect() { disconnectCount += 1 }
     func forget(addressText: String) {}
+}
+
+private struct VizioInputSessionFixture: RemoteSessionDriving {
+    let client: VizioHTTPSClient
+
+    var brand: TVBrand { .vizio }
+    func connect(addressText: String, onWaitingForApproval: @Sendable @MainActor () async -> Void)
+        async throws -> ConnectedTV
+    { throw TVSessionDriverError.notConnected }
+    func send(_ command: RemoteCommand) async throws { try await client.send(command) }
+    func convenience(_ request: TVConvenienceRequest) async throws -> TVConvenienceResponse {
+        try await client.convenience(request)
+    }
+    func forget(addressText: String) {}
+    func disconnect() async { await client.disconnect() }
 }
 
 private final class VizioConvenienceHTTPProtocol: URLProtocol, @unchecked Sendable {
@@ -1037,7 +1197,7 @@ private actor ConvenienceSonySessionDriver: RemoteSessionDriving {
 private struct StartedWriteTimeoutClock: RemoteSessionClock {
     let channel: ConvenienceSonyChannel
     func sleep(for duration: Duration) async throws {
-        if duration == .seconds(10) {
+        if duration == RemoteSessionConfiguration.production.commandTimeout {
             await channel.waitUntilWriteStarted()
             try await Task.sleep(for: .milliseconds(1))
         } else {

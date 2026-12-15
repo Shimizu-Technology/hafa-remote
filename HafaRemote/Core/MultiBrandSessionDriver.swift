@@ -150,6 +150,7 @@ actor MultiBrandSessionDriver: RemoteSessionDriving {
     }
 
     func send(_ command: RemoteCommand) async throws {
+        try Task.checkCancellation()
         switch activeBrand {
         case .samsung:
             try await samsung.send(command)
@@ -181,6 +182,18 @@ actor MultiBrandSessionDriver: RemoteSessionDriving {
         case .samsung: return try await samsung.convenience(request)
         case .sony: return try await sony.convenience(request)
         case .vizio: return try await vizio.convenience(request)
+        case .none: throw MultiBrandSessionDriverError.notConnected
+        }
+    }
+
+    func convenience(_ request: TVConvenienceRequest, scheduleWrite: @escaping TVConvenienceWriteScheduler)
+        async throws -> TVConvenienceResponse
+    {
+        try Task.checkCancellation()
+        switch activeBrand {
+        case .samsung: return try await samsung.convenience(request, scheduleWrite: scheduleWrite)
+        case .sony: return try await sony.convenience(request, scheduleWrite: scheduleWrite)
+        case .vizio: return try await vizio.convenience(request, scheduleWrite: scheduleWrite)
         case .none: throw MultiBrandSessionDriverError.notConnected
         }
     }

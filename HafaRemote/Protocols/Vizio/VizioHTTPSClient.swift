@@ -224,6 +224,7 @@ actor VizioHTTPSClient: VizioHTTPClienting {
             request.setValue(authToken, forHTTPHeaderField: "AUTH")
         }
 
+        if method == "PUT" { try RemoteCommandWriteContext.check() }
         do {
             let (data, response) = try await session.data(for: request)
             try Task.checkCancellation()
