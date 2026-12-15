@@ -111,6 +111,28 @@ struct SavedTVTests {
     }
 
     @MainActor
+    @Test("A Samsung alias that resembles a saved ID cannot override the verified ID")
+    func samsungAliasCannotMasqueradeAsSavedIdentity() throws {
+        let saved = SavedTV(
+            reportedDeviceID: "synthetic-manual-tv", displayName: "Synthetic Saved TV",
+            modelName: "Synthetic Model", firmwareVersion: nil, lastKnownAddress: "198.51.100.45"
+        )
+        let candidate = DiscoveredTV(
+            reportedIdentifier: saved.reportedDeviceID, displayName: "Synthetic Nearby TV",
+            modelName: "Synthetic Model",
+            address: try PrivateIPv4Address(documentationAddressForTesting: "198.51.100.46"),
+            verifiedDeviceID: "synthetic-different-tv"
+        )
+        guard
+            case .newCandidate(let target) = SavedTVDiscoveryAssociation.resolve(candidate, savedTVs: [saved])
+        else {
+            Issue.record("Only the verified ID may match a saved Samsung device ID")
+            return
+        }
+        #expect(target.reportedDeviceID == candidate.verifiedDeviceID)
+    }
+
+    @MainActor
     @Test("New saved records retain negotiated evidence without granting hardware proof")
     func firstSaveRetainsEvidence() throws {
         let evidence = TVCapabilityEvidence(

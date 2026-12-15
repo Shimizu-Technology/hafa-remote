@@ -271,7 +271,9 @@ enum ManualTVTargetFactory {
             || remembered?.expectedDiscoveredDeviceID == remembered?.expectedSavedDeviceID
         return TVConnectionTarget(
             brand: brand,
-            reportedDeviceID: remembered?.reportedDeviceID ?? "manual-pairing-candidate",
+            reportedDeviceID: (canReuseDiscoveryAlias
+                ? remembered?.reportedDeviceID : remembered?.expectedSavedDeviceID)
+                ?? "manual-pairing-candidate",
             address: address,
             controlPort: brand == .vizio && (vizioPort == 7345 || vizioPort == 9000)
                 ? vizioPort : usesKnownLegacyPort ? 9000 : port,

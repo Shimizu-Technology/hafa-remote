@@ -22,54 +22,106 @@ struct SamsungDiscoveryTests {
     }
 
     @MainActor
-    @Test("Discovery keeps verified identity when merging names and rejects names from a different TV")
-    func deduplicatesNamesWithoutMixingVerifiedIdentities() throws {
-        let address = try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.39")
-        let original = DiscoveredTV(
-            reportedIdentifier: "synthetic-first-alias", displayName: "TV", modelName: "Synthetic Model",
-            address: address, verifiedDeviceID: "synthetic-first-id"
-        )
-        let anotherName = DiscoveredTV(
-            reportedIdentifier: "synthetic-second-alias", displayName: "Den", modelName: "Synthetic Model",
-            address: address, verifiedDeviceID: "synthetic-first-id"
-        )
-        let replacement = DiscoveredTV(
-            reportedIdentifier: "synthetic-other-alias", displayName: "Family Room TV",
-            modelName: "Synthetic Model",
-            address: address, verifiedDeviceID: "synthetic-other-id"
-        )
-        let reusedAlias = DiscoveredTV(
-            reportedIdentifier: original.reportedIdentifier, displayName: original.displayName,
-            modelName: original.modelName, address: address, verifiedDeviceID: replacement.verifiedDeviceID
-        )
-        let backend = DiscoveryBackendSpy(events: [
-            .found(original), .found(anotherName), .found(replacement), .found(reusedAlias), .finished,
+    @Test(
+        "Stale and live advertisements preserve both verified TVs in either order", arguments: [false, true])
+    func resolvesSharedAliasInEitherOrder(staleFirst: Bool) async throws {
+        let oldAddress = try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.39")
+        let newAddress = try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.40")
+        let metadata = try #require(
+            SamsungBonjourMetadata(
+                txtRecordData: NetService.data(fromTXTRecord: [
+                    "id": Data("synthetic-tv-a-alias".utf8),
+                    "fn": Data("Synthetic TV A".utf8),
+                ]),
+                serviceName: "Synthetic TV A"
+            ))
+        let stale = metadata.candidate(
+            at: oldAddress,
+            deviceInfo: SamsungDeviceInfo(
+                reportedDeviceID: "synthetic-tv-b", modelName: "Synthetic Model B", firmwareVersion: nil,
+                supportsTokenAuthentication: true, displayName: "Synthetic TV B"))
+        let unnamedReplacement = metadata.candidate(
+            at: oldAddress,
+            deviceInfo: SamsungDeviceInfo(
+                reportedDeviceID: "synthetic-tv-b", modelName: "Synthetic Model B", firmwareVersion: nil,
+                supportsTokenAuthentication: true))
+        let live = metadata.candidate(
+            at: newAddress,
+            deviceInfo: SamsungDeviceInfo(
+                reportedDeviceID: "synthetic-tv-a", modelName: "Synthetic Model A", firmwareVersion: nil,
+                supportsTokenAuthentication: true, discoveryDUID: "uuid:SYNTHETIC-TV-A-ALIAS"))
+        let backend = ControllableDiscoveryBackend()
+        let store = TVDiscoveryStore(backend: backend)
+        let lookup = Task {
+            await store.findDevice(
+                stableDeviceKey: "samsung:synthetic-tv-a-alias", expectedSavedDeviceID: "synthetic-tv-a")
+        }
+        await backend.waitUntilStarted()
+        for candidate in staleFirst ? [stale, live] : [live, stale] {
+            backend.emit(.found(candidate))
+        }
+        backend.emit(.finished)
+
+        #expect(await lookup.value == live.connectionTarget)
+        #expect(store.televisions == [live, stale])
+        #expect(live.discoveryIdentifier == "synthetic-tv-a-alias")
+        #expect(live.displayName == "Synthetic TV A")
+        #expect(stale.discoveryIdentifier == nil)
+        #expect(stale.displayName == "Synthetic TV B")
+        #expect(unnamedReplacement.displayName == TVBrand.samsung.defaultDeviceName)
+        #expect(unnamedReplacement.discoveryIdentifier == nil)
+        #expect(Set(store.televisions.map(\.id)) == ["samsung:synthetic-tv-a", "samsung:synthetic-tv-b"])
+    }
+
+    @MainActor
+    @Test("Fresh Samsung endpoint evidence supersedes an occupied address without losing either identity")
+    func movesVerifiedTVToAnOccupiedEndpoint() async throws {
+        let first = try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.41")
+        let occupied = try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.42")
+        let newAddress = try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.43")
+        func candidate(_ label: String, at address: PrivateIPv4Address) -> DiscoveredTV {
+            DiscoveredTV(
+                reportedIdentifier: "synthetic-alias-\(label)", displayName: "Synthetic TV \(label)",
+                modelName: "Synthetic Model", address: address, verifiedDeviceID: "synthetic-tv-\(label)")
+        }
+        let originalA = candidate("a", at: occupied)
+        let originalB = candidate("b", at: first)
+        let movedB = candidate("b", at: occupied)
+        let movedA = candidate("a", at: newAddress)
+        // Both IDs have been listed, but neither can answer at the occupied
+        // address once a later response places a different TV there.
+        let backend = ControllableDiscoveryBackend(initialEvents: [
+            .found(originalB), .found(originalA), .found(movedB),
         ])
         let store = TVDiscoveryStore(backend: backend)
+        let lookup = Task {
+            await store.findDevice(
+                stableDeviceKey: "samsung:synthetic-alias-a", expectedSavedDeviceID: "synthetic-tv-a")
+        }
+        await backend.waitUntilStarted()
+        #expect(store.televisions == [movedB])
 
-        store.start()
-
-        let target = try #require(store.televisions.first?.connectionTarget)
-        #expect(store.televisions.count == 1)
-        #expect(target.suggestedDisplayName == "Den")
-        #expect(target.discoveryIdentifier == original.reportedIdentifier)
-        #expect(target.expectedDiscoveredDeviceID == original.verifiedDeviceID)
+        backend.emit(.found(movedA))
+        backend.emit(.finished)
+        #expect(await lookup.value == movedA.connectionTarget)
+        #expect(store.televisions == [movedA, movedB])
     }
 
     @MainActor
     @Test(
-        "An older manual pairing is found by verified identity even when a different TV advertises that alias"
-    )
-    func findsPreviouslyManualTVByVerifiedIdentity() async throws {
+        "Recovery uses verified identity even when the saved alias changes or a different TV advertises the key",
+        arguments: [false, true])
+    func findsSavedTVByVerifiedIdentity(useSavedAlias: Bool) async throws {
         let savedIdentity = "synthetic-saved-manual-tv"
+        let searchKey = useSavedAlias ? "synthetic-old-alias" : savedIdentity
         let other = DiscoveredTV(
-            reportedIdentifier: savedIdentity, displayName: "Synthetic Other TV",
+            reportedIdentifier: searchKey, displayName: "Synthetic Other TV",
             modelName: "Synthetic Model",
             address: try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.44"),
             verifiedDeviceID: "synthetic-other-tv"
         )
         let moved = DiscoveredTV(
-            reportedIdentifier: "synthetic-saved-bonjour-alias", displayName: "Synthetic Saved TV",
+            reportedIdentifier: "synthetic-new-alias", displayName: "Synthetic Saved TV",
             modelName: "Synthetic Model",
             address: try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.45"),
             verifiedDeviceID: savedIdentity
@@ -78,7 +130,8 @@ struct SamsungDiscoveryTests {
         let store = TVDiscoveryStore(backend: backend)
         let lookup = Task {
             await store.findDevice(
-                stableDeviceKey: "samsung:\(savedIdentity)", expectedSavedDeviceID: savedIdentity)
+                stableDeviceKey: "samsung:\(searchKey)",
+                expectedSavedDeviceID: useSavedAlias ? savedIdentity : nil)
         }
         await backend.waitUntilStarted()
         backend.emit(.found(other))

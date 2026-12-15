@@ -10,6 +10,8 @@ struct SamsungDeviceInfo: Equatable, Sendable {
     let networkConnection: SamsungNetworkConnection
     let macAddress: SamsungMACAddress?
     let powerState: TVPowerState
+    let displayName: String?
+    let discoveryDUID: String?
 
     init(
         reportedDeviceID: String,
@@ -18,7 +20,9 @@ struct SamsungDeviceInfo: Equatable, Sendable {
         supportsTokenAuthentication: Bool,
         networkConnection: SamsungNetworkConnection = .unavailable,
         macAddress: SamsungMACAddress? = nil,
-        powerState: TVPowerState = .unknown
+        powerState: TVPowerState = .unknown,
+        displayName: String? = nil,
+        discoveryDUID: String? = nil
     ) {
         self.reportedDeviceID = reportedDeviceID
         self.modelName = modelName
@@ -27,6 +31,8 @@ struct SamsungDeviceInfo: Equatable, Sendable {
         self.networkConnection = networkConnection
         self.macAddress = macAddress
         self.powerState = powerState
+        self.displayName = displayName
+        self.discoveryDUID = discoveryDUID
     }
 }
 
@@ -142,7 +148,9 @@ enum SamsungDeviceInfoParser {
             supportsTokenAuthentication: envelope.device.tokenAuthSupport?.lowercased() == "true",
             networkConnection: networkConnection,
             macAddress: macAddress,
-            powerState: powerState(from: envelope.device.powerState?.value)
+            powerState: powerState(from: envelope.device.powerState?.value),
+            displayName: envelope.device.name?.nonemptyTrimmed,
+            discoveryDUID: envelope.device.duid?.nonemptyTrimmed
         )
     }
 }
@@ -153,6 +161,7 @@ private struct SamsungDeviceInfoEnvelope: Decodable {
     struct Device: Decodable {
         let id: String?
         let duid: String?
+        let name: String?
         let modelName: String
         let firmwareVersion: String?
         let tokenAuthSupport: String?
@@ -163,6 +172,7 @@ private struct SamsungDeviceInfoEnvelope: Decodable {
         enum CodingKeys: String, CodingKey {
             case id
             case duid
+            case name
             case modelName
             case firmwareVersion
             case tokenAuthSupport = "TokenAuthSupport"

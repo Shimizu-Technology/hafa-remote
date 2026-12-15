@@ -302,6 +302,32 @@ struct SamsungProtocolCodecTests {
         #expect(query["token"] == nil)
     }
 
+    @Test("Samsung device-info requests bypass a cached response at a reused address")
+    func fetchesDeviceInfoWithoutLocalCache() async throws {
+        let address = try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.49")
+        let url = try #require(URL(string: "http://\(address.rawValue):8001/api/v2/"))
+        let cache = URLCache(memoryCapacity: 65_536, diskCapacity: 0, diskPath: nil)
+        let response = try #require(
+            HTTPURLResponse(
+                url: url, statusCode: 200, httpVersion: nil,
+                headerFields: ["Cache-Control": "max-age=3600", "Content-Type": "application/json"]))
+        let cachedRequest = URLRequest(url: url)
+        let staleData = Data(#"{"device":{"id":"synthetic-old-tv","modelName":"Synthetic Model"}}"#.utf8)
+        cache.storeCachedResponse(
+            CachedURLResponse(response: response, data: staleData, storagePolicy: .allowedInMemoryOnly),
+            for: cachedRequest)
+        try #require(cache.cachedResponse(for: cachedRequest)?.data == staleData)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = cache
+        configuration.protocolClasses = [SamsungDeviceInfoFreshResponseProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let result = try await SamsungDeviceInfoClient(session: session).fetchDeviceInfo(at: address)
+
+        #expect(result.reportedDeviceID == "synthetic-current-tv")
+    }
+
     @Test("Device parser retains only the reviewed capability fields")
     func parsesSafeDeviceInfo() throws {
         let response = Data(
@@ -432,6 +458,27 @@ struct SamsungProtocolCodecTests {
         #expect(!description.contains(token))
         #expect(!description.contains(fingerprint.base64EncodedString()))
     }
+}
+
+private final class SamsungDeviceInfoFreshResponseProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard request.cachePolicy == .reloadIgnoringLocalCacheData, let url = request.url,
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)
+        else {
+            client?.urlProtocol(self, didFailWithError: URLError(.resourceUnavailable))
+            return
+        }
+        let data = Data(#"{"device":{"id":"synthetic-current-tv","modelName":"Synthetic Model"}}"#.utf8)
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
 
 struct SamsungConnectionAttemptTrackerTests {

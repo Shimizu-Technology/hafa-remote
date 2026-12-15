@@ -161,9 +161,14 @@ actor SamsungPairingCoordinator: SamsungPairingCoordinating {
                         attemptID: attemptID
                     )
                 } catch SamsungConnectionError.denied where existingCredential != nil {
-                    throw SamsungPairingCoordinatorError.savedPairingRejected
+                    throw SamsungPairingRepairError(
+                        reason: .savedPairingRejected, address: address, identity: identity)
                 } catch SamsungConnectionError.certificateChanged {
-                    throw SamsungPairingCoordinatorError.certificateChanged
+                    guard existingCredential != nil else {
+                        throw SamsungPairingCoordinatorError.certificateChanged
+                    }
+                    throw SamsungPairingRepairError(
+                        reason: .certificateChanged, address: address, identity: identity)
                 }
                 try Task.checkCancellation()
                 guard
@@ -320,6 +325,15 @@ actor SamsungPairingCoordinator: SamsungPairingCoordinating {
         activeTV = nil
         await transport.disconnect()
     }
+}
+
+/// Carries the credential identity selected after this attempt's fresh preflight.
+struct SamsungPairingRepairError: LocalizedError, Equatable, Sendable {
+    let reason: SamsungPairingCoordinatorError
+    let address: PrivateIPv4Address
+    let identity: SamsungPairingCredentialIdentity
+
+    var errorDescription: String? { reason.errorDescription }
 }
 
 enum SamsungPairingCoordinatorError: LocalizedError, Equatable, Sendable {

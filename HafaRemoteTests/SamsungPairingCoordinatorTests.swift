@@ -63,6 +63,9 @@ struct SamsungPairingCoordinatorTests {
         // An explicit manual attempt at the address can still connect to its current TV.
         let manualTarget = ManualTVTargetFactory.target(
             address: address, brand: .samsung, savedTarget: target)
+        #expect(manualTarget.reportedDeviceID == "manual-pairing-candidate")
+        #expect(manualTarget.expectedDiscoveredDeviceID == nil)
+        #expect(manualTarget.discoveryIdentifier == nil)
         let connected = try await coordinator.connect(to: manualTarget) { approval.record() }
         #expect(connected.reportedDeviceID == replacement.reportedDeviceID)
         #expect(connected.discoveryIdentifier == nil)
@@ -71,6 +74,64 @@ struct SamsungPairingCoordinatorTests {
         #expect(await store.lookups == [replacementIdentity])
         #expect(await store.writes == [replacementIdentity])
         #expect(approval.count == 0)
+    }
+
+    @Test(
+        "Repair after manual address reuse removes only the failing TV's credential",
+        arguments: [SamsungConnectionError.denied, .certificateChanged])
+    func repairsOnlyTheIdentityVerifiedByTheFailingAttempt(error: SamsungConnectionError) async throws {
+        let address = try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.46")
+        let otherAddress = try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.47")
+        let original = try SamsungPairingCredentialIdentity(reportedDeviceID: "synthetic-tv-a")
+        let replacement = try SamsungPairingCredentialIdentity(reportedDeviceID: "synthetic-tv-b")
+        let credential = try SamsungPairingCredential(
+            token: "synthetic-token", certificateSHA256: Data(repeating: 8, count: 32))
+        let credentials = InMemorySamsungCredentialStore(seed: [
+            original: credential, replacement: credential,
+        ])
+        let target = DiscoveredTV(
+            reportedIdentifier: "synthetic-tv-a-alias", displayName: "Synthetic TV A",
+            modelName: "Synthetic Model", address: address, verifiedDeviceID: original.reportedDeviceID
+        ).connectionTarget
+        let coordinator = SamsungPairingCoordinator(
+            deviceInfoProvider: StubSamsungDeviceInfoProvider(reportedDeviceID: replacement.reportedDeviceID),
+            credentialStore: credentials,
+            transport: StubSamsungTransport(issuedCredential: credential, connectError: error)
+        )
+        let controller = RemoteSessionController(driver: coordinator)
+        let discoveryRequest = UUID()
+        await controller.connect(to: target, requestID: discoveryRequest)
+        #expect(await controller.state == .failed(.savedDeviceIdentityMismatch))
+        await #expect(throws: CancellationError.self) {
+            try await controller.forgetPairing(
+                for: address.rawValue, samsungRepairRequestID: discoveryRequest)
+        }
+
+        let manualRequest = UUID()
+        await controller.connect(
+            to: ManualTVTargetFactory.target(address: address, brand: .samsung, savedTarget: target),
+            requestID: manualRequest)
+        let failure = await controller.producerOwnership().snapshot
+        #expect(failure.state == (error == .denied ? .savedPairingRejected : .certificateChanged))
+        #expect(
+            failure.failedSamsungPairingTarget?.expectedDiscoveredDeviceID == replacement.reportedDeviceID)
+        await #expect(throws: CancellationError.self) {
+            try await controller.forgetPairing(
+                for: address.rawValue, samsungRepairRequestID: discoveryRequest)
+        }
+        await #expect(throws: CancellationError.self) {
+            try await controller.forgetPairing(
+                for: otherAddress.rawValue, samsungRepairRequestID: manualRequest)
+        }
+        #expect(await credentials.removals.isEmpty)
+
+        try await controller.forgetPairing(
+            for: address.rawValue, reportedDeviceID: original.reportedDeviceID,
+            samsungRepairRequestID: manualRequest)
+        #expect(await credentials.removals == [replacement])
+        #expect(
+            await credentials.credential(for: original, discardingLegacyCredentialFor: address) == credential)
+        #expect(await credentials.credential(for: replacement, discardingLegacyCredentialFor: address) == nil)
     }
 
     @Test("A remembered Samsung target refuses an already paired TV at its old address")
@@ -317,7 +378,10 @@ struct SamsungPairingCoordinatorTests {
             transport: transport
         )
 
-        await #expect(throws: SamsungPairingCoordinatorError.certificateChanged) {
+        let repair = SamsungPairingRepairError(
+            reason: .certificateChanged, address: address,
+            identity: try SamsungPairingCredentialIdentity(reportedDeviceID: "synthetic-device-id"))
+        await #expect(throws: repair) {
             try await coordinator.pair(addressText: address.rawValue)
         }
         let savedCredential = await store.credential(for: address)
@@ -346,7 +410,10 @@ struct SamsungPairingCoordinatorTests {
             transport: transport
         )
 
-        await #expect(throws: SamsungPairingCoordinatorError.savedPairingRejected) {
+        let repair = SamsungPairingRepairError(
+            reason: .savedPairingRejected, address: address,
+            identity: try SamsungPairingCredentialIdentity(reportedDeviceID: "synthetic-device-id"))
+        await #expect(throws: repair) {
             try await coordinator.pair(addressText: address.rawValue)
         }
         let savedCredential = await store.credential(for: address)
@@ -872,6 +939,7 @@ private actor InMemorySamsungCredentialStore: SamsungPairingCredentialStoring {
     private var legacyValues: [PrivateIPv4Address: SamsungPairingCredential] = [:]
     private(set) var lookups: [SamsungPairingCredentialIdentity] = []
     private(set) var writes: [SamsungPairingCredentialIdentity] = []
+    private(set) var removals: [SamsungPairingCredentialIdentity] = []
 
     init(seed: [SamsungPairingCredentialIdentity: SamsungPairingCredential] = [:]) {
         values = seed
@@ -909,6 +977,7 @@ private actor InMemorySamsungCredentialStore: SamsungPairingCredentialStoring {
         for identity: SamsungPairingCredentialIdentity,
         legacyAddress: PrivateIPv4Address?
     ) {
+        removals.append(identity)
         values[identity] = nil
         if let legacyAddress {
             legacyValues[legacyAddress] = nil

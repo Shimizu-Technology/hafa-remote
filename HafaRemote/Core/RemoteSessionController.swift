@@ -214,6 +214,7 @@ actor RemoteSessionController {
     private var publishedStateGeneration: UUID?
     private var publishedStateProducedAt: ContinuousClock.Instant = .now
     private var publishedActivityStartedAt: ContinuousClock.Instant = .now
+    private var failedSamsungPairingTarget: TVConnectionTarget?
     private var stateUpdateContinuations: [UUID: AsyncStream<RemoteSessionStateUpdate>.Continuation] = [:]
     private var stateContinuations: [UUID: AsyncStream<RemoteSessionState>.Continuation] = [:]
 
@@ -266,7 +267,8 @@ actor RemoteSessionController {
 
     private func currentStateUpdate() -> RemoteSessionStateUpdate {
         RemoteSessionStateUpdate(
-            state: state, requestID: publishedStateRequestID ?? stateRequestID,
+            state: state, failedSamsungPairingTarget: failedSamsungPairingTarget,
+            requestID: publishedStateRequestID ?? stateRequestID,
             generation: publishedStateGeneration ?? generation, producedAt: publishedStateProducedAt,
             activityStartedAt: publishedActivityStartedAt)
     }
@@ -625,7 +627,8 @@ actor RemoteSessionController {
     func forgetPairing(
         for addressText: String,
         reportedDeviceID: String? = nil,
-        brand: TVBrand = .samsung
+        brand: TVBrand = .samsung,
+        samsungRepairRequestID: UUID? = nil
     ) async throws {
         guard TVDistributionPolicy.current.permits(brand) else {
             throw RemoteCredentialRemovalError.unsupported
@@ -633,6 +636,19 @@ actor RemoteSessionController {
         let activityStartedAt = ContinuousClock.now
         try await waitForPairingRemoval()
         try Task.checkCancellation()
+        let repairTarget: TVConnectionTarget?
+        let credentialID: String?
+        if let samsungRepairRequestID {
+            guard brand == .samsung, stateRequestID == samsungRepairRequestID,
+                publishedStateGeneration == generation, let target = failedSamsungPairingTarget,
+                target.address.rawValue == addressText, let verifiedID = target.expectedDiscoveredDeviceID
+            else { throw CancellationError() }
+            repairTarget = target
+            credentialID = verifiedID
+        } else {
+            repairTarget = nil
+            credentialID = reportedDeviceID
+        }
         let removalID = UUID()
         pairingRemovalID = removalID
 
@@ -662,7 +678,7 @@ actor RemoteSessionController {
         let driverTask = Task {
             try await driver.forget(
                 addressText: addressText,
-                reportedDeviceID: reportedDeviceID,
+                reportedDeviceID: credentialID,
                 brand: brand
             )
         }
@@ -700,7 +716,8 @@ actor RemoteSessionController {
             {
                 if let timeoutError = error as? RemoteSessionControllerError {
                     transition(
-                        to: .failed(.timedOut(timeoutError.operation)), activityStartedAt: activityStartedAt)
+                        to: .failed(.timedOut(timeoutError.operation)), activityStartedAt: activityStartedAt,
+                        samsungRepairTarget: timeoutError.operation == .forgetPairing ? repairTarget : nil)
                 } else {
                     transition(to: .failed(.unexpected), activityStartedAt: activityStartedAt)
                 }
@@ -992,6 +1009,20 @@ actor RemoteSessionController {
     private func handleConnectionFailure(
         _ error: Error, generation requestedGeneration: UUID, activityStartedAt: ContinuousClock.Instant
     ) {
+        if let repair = error as? SamsungPairingRepairError {
+            let identity = repair.identity.reportedDeviceID
+            let confirmedDiscovery = connectionTarget?.expectedDiscoveredDeviceID == identity
+            let retryTarget = TVConnectionTarget(
+                brand: .samsung, reportedDeviceID: identity, address: repair.address, controlPort: 8002,
+                suggestedDisplayName: confirmedDiscovery ? connectionTarget?.suggestedDisplayName : nil,
+                discoveryIdentifier: confirmedDiscovery ? connectionTarget?.discoveryIdentifier : nil,
+                expectedDiscoveredDeviceID: identity
+            )
+            transition(
+                to: repair.reason == .savedPairingRejected ? .savedPairingRejected : .certificateChanged,
+                activityStartedAt: activityStartedAt, samsungRepairTarget: retryTarget)
+            return
+        }
         if let timeoutError = error as? RemoteSessionControllerError {
             transition(to: .failed(.timedOut(timeoutError.operation)), activityStartedAt: activityStartedAt)
             scheduleReconnect(generation: requestedGeneration, activityStartedAt: activityStartedAt)
@@ -1484,14 +1515,17 @@ actor RemoteSessionController {
     }
 
     private func transition(
-        to newState: RemoteSessionState, activityStartedAt: ContinuousClock.Instant = .now
+        to newState: RemoteSessionState, activityStartedAt: ContinuousClock.Instant = .now,
+        samsungRepairTarget: TVConnectionTarget? = nil
     ) {
         let didChangeState = state != newState
         guard
             didChangeState || publishedStateRequestID != stateRequestID
                 || publishedStateGeneration != generation || publishedActivityStartedAt != activityStartedAt
+                || failedSamsungPairingTarget != samsungRepairTarget
         else { return }
         state = newState
+        failedSamsungPairingTarget = samsungRepairTarget
         publishedStateRequestID = stateRequestID
         publishedStateGeneration = generation
         publishedStateProducedAt = .now

@@ -19,6 +19,7 @@ enum RemoteSessionState: Equatable, Sendable {
 /// These process-local values are never logged or exported as diagnostics.
 struct RemoteSessionStateUpdate: Equatable, Sendable {
     let state: RemoteSessionState
+    let failedSamsungPairingTarget: TVConnectionTarget?
     let requestID: UUID
     let generation: UUID
     let producedAt: ContinuousClock.Instant
