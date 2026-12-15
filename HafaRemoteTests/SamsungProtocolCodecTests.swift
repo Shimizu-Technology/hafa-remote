@@ -824,7 +824,7 @@ struct SamsungTrustPolicyTests {
     }
 }
 
-private final class SamsungPingProbeHarness: @unchecked Sendable {
+final class SamsungPingProbeHarness: @unchecked Sendable {
     private let lock = NSLock()
     private var callback: (@Sendable (Error?) -> Void)?
     let callbackInstalled: AsyncStream<Void>
@@ -833,6 +833,8 @@ private final class SamsungPingProbeHarness: @unchecked Sendable {
     init() {
         (callbackInstalled, callbackInstalledContinuation) = AsyncStream.makeStream()
     }
+
+    var hasPendingCallback: Bool { lock.withLock { callback != nil } }
 
     func install(_ callback: @escaping @Sendable (Error?) -> Void) {
         lock.lock()

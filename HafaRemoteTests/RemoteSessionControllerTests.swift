@@ -69,7 +69,7 @@ struct RemoteSessionControllerTests {
         await driver.publish(power: .on, identity: television.stableDeviceKey)
         #expect(await session.state == .offline)
         await session.applicationWillEnterForeground()
-        #expect(await session.state == .connected(television))
+        await waitUntil { await session.state == .connected(television) }
         await session.disconnect()
     }
 
@@ -191,7 +191,7 @@ struct RemoteSessionControllerTests {
         await session.applicationDidEnterBackground()
         #expect(await session.state == .idle)
         await session.applicationWillEnterForeground()
-        #expect(await session.state == .connected(tv))
+        await waitUntil { await session.state == .connected(tv) }
         #expect(await driver.connectCallCount == 2)
         await session.disconnect()
     }
@@ -238,6 +238,7 @@ struct RemoteSessionControllerTests {
         await session.connect(to: candidate)
         await session.applicationDidEnterBackground()
         await session.applicationWillEnterForeground()
+        await waitUntil { await session.state == .connected(tv) }
 
         #expect(await driver.presentedTargets == [candidate, tv.connectionTarget])
         #expect(await driver.presentedTargets.last?.expectedSavedDeviceID == tv.reportedDeviceID)
@@ -252,6 +253,130 @@ struct RemoteSessionControllerTests {
         #expect(configuration.healthCheckTimeout == .seconds(16))
         #expect(configuration.healthCheckRetryDelay == .seconds(3))
         #expect(configuration.networkLossGracePeriod == .seconds(2))
+    }
+
+    @Test("Samsung reader EOF invalidates the socket before or after publication", arguments: [false, true])
+    func samsungReaderEOFPublishesLoss(closesBeforePublication: Bool) async throws {
+        let tv = try documentationTV(address: "192.0.2.51", reportedDeviceID: "synthetic-eof-tv")
+        let socket = SamsungPeerFixture()
+        let driver = SamsungLivenessDriver(tv: tv, sockets: [socket])
+        let session = RemoteSessionController(
+            driver: driver, configuration: testConfiguration(reconnectDelays: []))
+        if !closesBeforePublication {
+            await session.connect(to: tv.connectionTarget)
+            #expect(await session.state == .connected(tv))
+        }
+
+        await SamsungCommandTransport.readEvents(liveness: socket.liveness, query: SamsungAppListQuery()) {
+            throw URLError(.networkConnectionLost)
+        }
+
+        if closesBeforePublication {
+            await session.connect(to: tv.connectionTarget)
+            #expect(await session.state == .offline)
+        }
+        await waitUntil { await session.state == .offline }
+        #expect(socket.liveness.isClosed)
+        await #expect(throws: RemoteSessionControllerError.notConnected) { try await session.send(.select) }
+        await session.disconnect()
+    }
+
+    @Test("A late Samsung pong cannot supply peer evidence for the replacement socket")
+    func lateSamsungPongCannotKeepReplacementConnected() async throws {
+        let tv = try documentationTV(address: "192.0.2.52", reportedDeviceID: "synthetic-pong-generation-tv")
+        let old = SamsungPeerFixture()
+        let current = SamsungPeerFixture()
+        let clock = ManualRemoteSessionClock()
+        let driver = SamsungLivenessDriver(tv: tv, sockets: [old, current])
+        let session = RemoteSessionController(
+            driver: driver, clock: clock,
+            configuration: testConfiguration(reconnectDelays: [], healthCheckInterval: .seconds(5)))
+        await session.connect(to: tv.connectionTarget)
+        await advanceSamsungPolls(clock)
+        await waitUntil { old.ping.hasPendingCallback }
+
+        await session.connect(to: tv.connectionTarget)
+        #expect(old.liveness.generation != current.liveness.generation)
+        await advanceSamsungPolls(clock)
+        await waitUntil { current.ping.hasPendingCallback }
+        let currentResponse = current.liveness.lastPeerResponse
+        let oldResponse = old.liveness.lastPeerResponse
+        old.ping.complete(error: nil)
+        #expect(current.liveness.lastPeerResponse == currentResponse)
+        #expect(await session.state == .connected(tv))
+
+        await waitUntil { await clock.pendingSleeps.contains(.seconds(5)) }
+        await resume(clock: clock, duration: .seconds(3))
+        await waitUntil { await session.state == .offline }
+        #expect(old.liveness.lastPeerResponse == oldResponse)
+        current.ping.complete(error: nil)
+        await session.disconnect()
+    }
+
+    @Test("Samsung writes leave both the quiet interval and the pending pong deadline running")
+    func successfulSamsungWritesDoNotKeepSilentSocketAlive() async throws {
+        let tv = try documentationTV(address: "192.0.2.53", reportedDeviceID: "synthetic-silent-tv")
+        let socket = SamsungPeerFixture()
+        let clock = ManualRemoteSessionClock()
+        let driver = SamsungLivenessDriver(tv: tv, sockets: [socket])
+        let session = RemoteSessionController(
+            driver: driver, clock: clock,
+            configuration: testConfiguration(reconnectDelays: [], healthCheckInterval: .seconds(5)))
+        await session.connect(to: tv.connectionTarget)
+
+        let response = socket.liveness.lastPeerResponse
+        try await session.send(.up)
+        try await session.send(.down)
+        await advanceSamsungPolls(clock)
+        await waitUntil { socket.ping.hasPendingCallback }
+        try await session.send(.left)
+        try await session.send(.right)
+        #expect(socket.liveness.lastPeerResponse == response)
+        #expect(await driver.sentCommands == [.up, .down, .left, .right])
+
+        await waitUntil { await clock.pendingSleeps.contains(.seconds(5)) }
+        await resume(clock: clock, duration: .seconds(3))
+        await waitUntil { await session.state == .offline }
+        socket.ping.complete(error: nil)
+        await session.disconnect()
+    }
+
+    @Test("Samsung pongs keep the socket connected while port-8001 power reads expire")
+    func samsungPongSurvivesMetadataExpiry() async throws {
+        let base = try documentationTV(address: "192.0.2.54", reportedDeviceID: "synthetic-metadata-tv")
+        let powered = base.applying(
+            TVSessionObservation(stableDeviceKey: base.stableDeviceKey, powerState: .on))
+        let socket = SamsungPeerFixture()
+        let clock = ManualRemoteSessionClock()
+        let driver = SamsungLivenessDriver(tv: powered, sockets: [socket], stallsObservation: true)
+        let session = RemoteSessionController(
+            driver: driver, clock: clock,
+            configuration: testConfiguration(reconnectDelays: [], healthCheckInterval: .seconds(5)))
+        await session.connect(to: powered.connectionTarget)
+
+        for poll in 1...2 {
+            let previousResponse = socket.liveness.lastPeerResponse
+            await advanceSamsungPolls(clock)
+            await waitUntil { socket.ping.hasPendingCallback }
+            await waitUntil { await driver.observationCalls == poll }
+            await waitUntil { await clock.pendingSleeps.filter { $0 == .seconds(3) }.count == 2 }
+            socket.ping.complete(error: nil)
+            await waitUntil { socket.liveness.lastPeerResponse > previousResponse }
+            await waitUntil { await clock.pendingSleeps.filter { $0 == .seconds(3) }.count == 1 }
+            await resume(clock: clock, duration: .seconds(3))
+            await waitUntil { await driver.expiredObservations == poll }
+            await waitUntil { await session.state == .connected(base) }
+        }
+        #expect(!socket.liveness.isClosed)
+        try await session.send(.select)
+        #expect(await driver.sentCommands == [.select])
+        await session.disconnect()
+    }
+
+    private func advanceSamsungPolls(_ clock: ManualRemoteSessionClock) async {
+        await waitUntil { await clock.pendingSleeps.filter { $0 == .seconds(5) }.count == 2 }
+        await resume(clock: clock, duration: .seconds(5))
+        await resume(clock: clock, duration: .seconds(5))
     }
 
     @MainActor
@@ -1591,7 +1716,7 @@ struct RemoteSessionControllerTests {
 
         await session.applicationWillEnterForeground()
 
-        #expect(await session.state == .connected(tv))
+        await waitUntil { await session.state == .connected(tv) }
         #expect(await driver.connectCallCount == 2)
     }
 
@@ -1619,7 +1744,7 @@ struct RemoteSessionControllerTests {
             await session.applicationDidEnterBackground()
             #expect(await session.state == .offline)
             await session.applicationWillEnterForeground()
-            #expect(await session.state == .connected(tv))
+            await waitUntil { await session.state == .connected(tv) }
         }
 
         #expect(await driver.connectCallCount == 11)
@@ -1656,16 +1781,13 @@ struct RemoteSessionControllerTests {
         #expect(await session.state == .offline)
         #expect(await driver.callLog == ["connect", "disconnect-start"])
 
-        let foreground = Task {
-            await session.applicationWillEnterForeground()
-        }
+        await session.applicationWillEnterForeground()
         await waitUntil { await session.state == .reconnecting(attempt: 1) }
 
         #expect(await driver.callLog == ["connect", "disconnect-start"])
         await driver.completeDisconnect()
-        await foreground.value
 
-        #expect(await session.state == .connected(tv))
+        await waitUntil { await session.state == .connected(tv) }
         #expect(
             await driver.callLog == [
                 "connect", "disconnect-start", "disconnect-finish", "connect",
@@ -1694,20 +1816,70 @@ struct RemoteSessionControllerTests {
         await session.applicationDidEnterBackground()
         _ = await disconnectStarts.next()
 
-        let foreground = Task {
-            await session.applicationWillEnterForeground()
-        }
+        await session.applicationWillEnterForeground()
         await waitUntil { await session.state == .reconnecting(attempt: 1) }
 
         await session.applicationDidEnterBackground()
         #expect(await session.state == .offline)
 
         await driver.completeDisconnect()
-        await foreground.value
+        await waitUntil { await driver.callLog.last == "disconnect-finish" }
 
         #expect(await session.state == .offline)
         #expect(await driver.callLog == ["connect", "disconnect-start", "disconnect-finish"])
         await session.disconnect()
+    }
+
+    @MainActor
+    @Test(
+        "The Home scene consumer cancels a parked foreground handshake before delivering the next active edge"
+    )
+    func sceneConsumerCancelsForegroundHandshake() async throws {
+        let original = try documentationTV(address: "192.0.2.49", reportedDeviceID: "synthetic-lifecycle-tv")
+        let stale = try documentationTV(address: "192.0.2.50", reportedDeviceID: original.reportedDeviceID)
+        let driver = LifecycleHandshakeFixture(current: original, stale: stale)
+        let controller = RemoteSessionController(
+            driver: driver, configuration: testConfiguration(reconnectDelays: []))
+        let store = RemoteSessionStore(controller: controller)
+        await store.connect(to: original.connectionTarget)
+
+        let updates = await controller.states()
+        let observed = Task {
+            var states: [RemoteSessionState] = []
+            for await state in updates {
+                states.append(state)
+                if state == .idle { break }
+            }
+            return states
+        }
+        let events = ScenePhaseEvents()
+        let consumer = Task { await events.consume(session: store, onBackground: {}) }
+        defer { consumer.cancel() }
+        events.continuation.yield(.background)
+        await waitUntil { await controller.state == .offline }
+        events.continuation.yield(.active)
+        await waitUntil { await driver.isParked }
+
+        events.continuation.yield(.background)
+        await waitUntil {
+            guard await driver.cancelledParkedHandshake else { return false }
+            return await controller.state == .offline
+        }
+        #expect(await driver.isParked)
+        events.continuation.yield(.active)
+        await waitUntil {
+            guard await driver.connectionCount == 3 else { return false }
+            return await controller.state == .connected(original)
+        }
+
+        await driver.finishParkedHandshake()
+        await waitUntil { await driver.didFinishParkedHandshake }
+        await waitUntil { @MainActor in store.connectedTV == original }
+        #expect(await controller.state == .connected(original))
+        await controller.disconnect()
+        let states = await observed.value
+        #expect(states.filter { $0 == .offline }.count == 2)
+        #expect(!states.contains(.connected(stale)))
     }
 
     @Test("A meaningful network recovery bypasses the pending delay")
@@ -2272,12 +2444,10 @@ struct RemoteSessionControllerTests {
 
         await session.applicationDidEnterBackground()
         _ = await disconnectStarts.next()
-        let foreground = Task { await session.applicationWillEnterForeground() }
+        await session.applicationWillEnterForeground()
         await waitUntil { await session.state == .reconnecting(attempt: 1) }
         await resume(clock: clock, duration: .seconds(4))
-        await foreground.value
-
-        #expect(await session.state == .failed(.timedOut(.disconnect)))
+        await waitUntil { await session.state == .failed(.timedOut(.disconnect)) }
         await driver.completeDisconnect()
         await waitUntil { await session.state == .reconnecting(attempt: 1) }
         await resume(clock: clock, duration: .seconds(2))
@@ -2309,9 +2479,8 @@ struct RemoteSessionControllerTests {
 
         await session.applicationDidEnterBackground()
         _ = await disconnectStarts.next()
-        let foreground = Task { await session.applicationWillEnterForeground() }
+        await session.applicationWillEnterForeground()
         await resume(clock: clock, duration: .seconds(4))
-        await foreground.value
 
         await waitUntil { await driver.cancelledDisconnectCount == 1 }
         await waitUntil { await clock.pendingSleeps.contains(.seconds(2)) }
@@ -2344,6 +2513,106 @@ private enum PendingHealthCancellationAction: Equatable {
     case background
     case disconnect
     case replaceSession
+}
+
+private actor LifecycleHandshakeFixture: RemoteSessionDriving {
+    private let current: ConnectedTV
+    private let stale: ConnectedTV
+    private var parkedHandshake: CheckedContinuation<Void, Never>?
+    private(set) var connectionCount = 0
+    private(set) var cancelledParkedHandshake = false
+    private(set) var didFinishParkedHandshake = false
+
+    var isParked: Bool { parkedHandshake != nil }
+
+    init(current: ConnectedTV, stale: ConnectedTV) {
+        self.current = current
+        self.stale = stale
+    }
+
+    func connect(
+        addressText: String,
+        onWaitingForApproval: @escaping @Sendable @MainActor () async -> Void
+    ) async throws -> ConnectedTV {
+        connectionCount += 1
+        guard connectionCount == 2 else { return current }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { parkedHandshake = $0 }
+        } onCancel: {
+            Task { await self.recordCancellation() }
+        }
+        didFinishParkedHandshake = true
+        return stale
+    }
+
+    func finishParkedHandshake() {
+        let continuation = parkedHandshake
+        parkedHandshake = nil
+        continuation?.resume()
+    }
+
+    private func recordCancellation() { cancelledParkedHandshake = true }
+    func send(_ command: RemoteCommand) {}
+    func forget(addressText: String) {}
+    func disconnect() {}
+}
+
+private struct SamsungPeerFixture {
+    let liveness: TVPeerLiveness
+    let ping: SamsungPingProbeHarness
+
+    init() {
+        let ping = SamsungPingProbeHarness()
+        self.ping = ping
+        liveness = TVPeerLiveness { _ in try await SamsungPingProbe.run(ping.install) }
+    }
+}
+
+private actor SamsungLivenessDriver: RemoteSessionDriving {
+    private let tv: ConnectedTV
+    private var sockets: [SamsungPeerFixture]
+    private var activeSocket: SamsungPeerFixture?
+    private let stallsObservation: Bool
+    private(set) var observationCalls = 0
+    private(set) var expiredObservations = 0
+    private(set) var sentCommands: [RemoteCommand] = []
+
+    init(tv: ConnectedTV, sockets: [SamsungPeerFixture], stallsObservation: Bool = false) {
+        self.tv = tv
+        self.sockets = sockets
+        self.stallsObservation = stallsObservation
+    }
+
+    func connect(
+        addressText: String,
+        onWaitingForApproval: @escaping @Sendable @MainActor () async -> Void
+    ) async throws -> ConnectedTV {
+        guard !sockets.isEmpty else { throw SamsungConnectionError.unavailable }
+        activeSocket = sockets.removeFirst()
+        return tv
+    }
+
+    func peerLiveness() async -> TVPeerLiveness? { activeSocket?.liveness }
+
+    func sessionObservation() async throws -> TVSessionObservation? {
+        observationCalls += 1
+        guard stallsObservation else { return nil }
+        do {
+            try await Task.sleep(for: .seconds(60))
+        } catch {
+            expiredObservations += 1
+            throw error
+        }
+        return nil
+    }
+
+    func send(_ command: RemoteCommand) { sentCommands.append(command) }
+    func forget(addressText: String) {}
+
+    func disconnect() {
+        activeSocket?.liveness.close()
+        activeSocket = nil
+    }
 }
 
 private actor SuspendedHealthRemoteSessionDriver: RemoteSessionDriving {

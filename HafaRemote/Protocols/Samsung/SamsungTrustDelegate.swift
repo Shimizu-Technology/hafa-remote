@@ -62,10 +62,14 @@ final class SamsungTrustDelegate: NSObject, URLSessionWebSocketDelegate, @unchec
     private let lock = NSLock()
     private var policy: SamsungTrustPolicy
     private var storedFailure: SamsungTrustFailure?
-    private var webSocketClosed = false
+    private let onWebSocketClosed: @Sendable () -> Void
 
-    init(address: PrivateIPv4Address, mode: SamsungTrustMode) {
+    init(
+        address: PrivateIPv4Address, mode: SamsungTrustMode,
+        onWebSocketClosed: @escaping @Sendable () -> Void = {}
+    ) {
         policy = SamsungTrustPolicy(address: address, mode: mode)
+        self.onWebSocketClosed = onWebSocketClosed
     }
 
     /// This is only a candidate until the TV returns a token after physical approval.
@@ -75,10 +79,6 @@ final class SamsungTrustDelegate: NSObject, URLSessionWebSocketDelegate, @unchec
 
     var failure: SamsungTrustFailure? {
         lock.withLock { storedFailure }
-    }
-
-    var isWebSocketClosed: Bool {
-        lock.withLock { webSocketClosed }
     }
 
     func urlSession(
@@ -127,7 +127,7 @@ final class SamsungTrustDelegate: NSObject, URLSessionWebSocketDelegate, @unchec
         didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
         reason: Data?
     ) {
-        lock.withLock { webSocketClosed = true }
+        onWebSocketClosed()
     }
 
     func urlSession(
@@ -136,6 +136,6 @@ final class SamsungTrustDelegate: NSObject, URLSessionWebSocketDelegate, @unchec
         didCompleteWithError error: Error?
     ) {
         guard task is URLSessionWebSocketTask else { return }
-        lock.withLock { webSocketClosed = true }
+        onWebSocketClosed()
     }
 }

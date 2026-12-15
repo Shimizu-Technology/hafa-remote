@@ -18,12 +18,11 @@ protocol SamsungTransporting: TVDriver {
 actor SamsungCommandTransport: SamsungTransporting {
     private var session: URLSession?
     private var webSocket: URLSessionWebSocketTask?
-    private var trustDelegate: SamsungTrustDelegate?
     private var attempts = SamsungConnectionAttemptTracker()
     private let commandSerializer = SamsungCommandSerializer()
     private var appQuery = SamsungAppListQuery()
     private var appReadTask: Task<Void, Never>?
-    private var socketGeneration = UUID()
+    private var liveness: TVPeerLiveness?
     private let pairingTimeout: Duration
 
     init(pairingTimeout: Duration = .seconds(45)) {
@@ -37,7 +36,6 @@ actor SamsungCommandTransport: SamsungTransporting {
     ) async throws -> SamsungPairingCredential {
         try Task.checkCancellation()
         disconnectCurrentSocket()
-        await appQuery.reset()
         attempts.begin(attemptID)
 
         var attemptSession: URLSession?
@@ -51,7 +49,12 @@ actor SamsungCommandTransport: SamsungTransporting {
             } else {
                 trustMode = .firstPairingRequiringOnTVApproval
             }
-            let delegate = SamsungTrustDelegate(address: address, mode: trustMode)
+            let liveness = TVPeerLiveness { [weak self] generation in
+                guard let self else { throw SamsungConnectionError.notConnected }
+                try await self.checkConnection(generation: generation)
+            }
+            let delegate = SamsungTrustDelegate(
+                address: address, mode: trustMode, onWebSocketClosed: liveness.close)
             attemptDelegate = delegate
             let configuration = URLSessionConfiguration.ephemeral
             configuration.waitsForConnectivity = false
@@ -73,7 +76,7 @@ actor SamsungCommandTransport: SamsungTransporting {
             attemptSocket = createdSocket
             session = createdSession
             webSocket = createdSocket
-            trustDelegate = delegate
+            self.liveness = liveness
             createdSocket.maximumMessageSize = 1_048_576
             createdSocket.resume()
 
@@ -82,16 +85,20 @@ actor SamsungCommandTransport: SamsungTransporting {
                 trustMode: trustMode,
                 existingCredential: credential
             )
-            guard attempts.isCurrent(attemptID) else {
+            try Task.checkCancellation()
+            guard attempts.isCurrent(attemptID), !liveness.isClosed else {
                 throw SamsungConnectionError.unavailable
             }
             guard let fingerprint = delegate.candidateFingerprint else {
                 throw SamsungConnectionError.missingCertificate
             }
-            let generation = socketGeneration
+            liveness.recordResponse()
             let query = appQuery
-            appReadTask = Task { [weak self] in
-                await self?.readAppEvents(on: createdSocket, generation: generation, query: query)
+            appReadTask = Task {
+                await Self.readEvents(liveness: liveness, query: query) {
+                    try await createdSocket.receive()
+                }
+                if liveness.isClosed { createdSocket.cancel(with: .goingAway, reason: nil) }
             }
             return try SamsungPairingCredential(
                 token: token,
@@ -124,14 +131,15 @@ actor SamsungCommandTransport: SamsungTransporting {
     }
 
     func convenience(_ request: TVConvenienceRequest) async throws -> TVConvenienceResponse {
-        guard let socket = webSocket else { throw SamsungConnectionError.notConnected }
+        guard let socket = webSocket, liveness?.isClosed == false else {
+            throw SamsungConnectionError.notConnected
+        }
         let query = appQuery
-        let generation = socketGeneration
         switch request {
         case .apps:
             let apps = try await listApps(on: socket, query: query)
             try Task.checkCancellation()
-            guard socketGeneration == generation, webSocket === socket else { throw CancellationError() }
+            guard webSocket === socket, liveness?.isClosed == false else { throw CancellationError() }
             return .apps(apps)
         case .launch(let app):
             guard app.target.brand == .samsung else { throw TVConvenienceError.wrongTV }
@@ -142,7 +150,7 @@ actor SamsungCommandTransport: SamsungTransporting {
                 }
             }
             try Task.checkCancellation()
-            guard socketGeneration == generation, webSocket === socket else { throw CancellationError() }
+            guard webSocket === socket, liveness?.isClosed == false else { throw CancellationError() }
             guard available.contains(where: { $0.target == app.target }) else {
                 throw TVConvenienceError.unavailable
             }
@@ -179,32 +187,35 @@ actor SamsungCommandTransport: SamsungTransporting {
         }
     }
 
-    private func readAppEvents(
-        on socket: URLSessionWebSocketTask, generation: UUID, query: SamsungAppListQuery
+    static func readEvents(
+        liveness: TVPeerLiveness, query: SamsungAppListQuery,
+        receive: @Sendable () async throws -> URLSessionWebSocketTask.Message
     ) async {
         do {
-            while socketGeneration == generation, !Task.isCancelled {
-                let message = try await socket.receive()
-                guard socketGeneration == generation, webSocket === socket, !Task.isCancelled else { return }
+            while !liveness.isClosed, !Task.isCancelled {
+                let message = try await receive()
+                guard !liveness.isClosed, !Task.isCancelled else { return }
+                if case .unauthorized = try? SamsungProtocolCodec.event(from: message) {
+                    liveness.close()
+                    await query.receive(.failure(SamsungConnectionError.denied))
+                    return
+                }
+                liveness.recordResponse()
                 do {
                     if let apps = try SamsungAppCodec.apps(from: message) {
                         await query.receive(.success(apps))
                     }
                 } catch { await query.receive(.failure(TVConvenienceError.invalidResponse)) }
-                if case .unauthorized = try? SamsungProtocolCodec.event(from: message) {
-                    await query.receive(.failure(SamsungConnectionError.denied))
-                    socket.cancel(with: .goingAway, reason: nil)
-                    return
-                }
             }
         } catch {
-            guard socketGeneration == generation else { return }
+            guard !Task.isCancelled else { return }
+            liveness.close()
             await query.receive(.failure(SamsungConnectionError.unavailable))
         }
     }
 
     func send(_ command: RemoteCommand) async throws {
-        guard let webSocket else {
+        guard let webSocket, liveness?.isClosed == false else {
             throw SamsungConnectionError.notConnected
         }
         let message = try SamsungProtocolCodec.remoteMessage(for: command)
@@ -220,7 +231,7 @@ actor SamsungCommandTransport: SamsungTransporting {
     }
 
     func sendText(_ input: RemoteTextInput) async throws {
-        guard let webSocket else {
+        guard let webSocket, liveness?.isClosed == false else {
             throw SamsungConnectionError.notConnected
         }
         let messages = try SamsungProtocolCodec.textMessages(for: input)
@@ -239,22 +250,34 @@ actor SamsungCommandTransport: SamsungTransporting {
     }
 
     func checkConnection() async throws {
-        guard let webSocket, let trustDelegate else {
+        guard let liveness else { throw SamsungConnectionError.notConnected }
+        try await liveness.checkConnection()
+    }
+
+    private func checkConnection(generation: UUID) async throws {
+        guard let webSocket, let liveness, liveness.generation == generation else {
             throw SamsungConnectionError.notConnected
         }
         let isTerminallyClosed: @Sendable () -> Bool = {
-            trustDelegate.isWebSocketClosed
+            liveness.isClosed
                 || webSocket.state == .completed
                 || webSocket.state == .canceling
         }
         try Task.checkCancellation()
-        guard !isTerminallyClosed() else { throw SamsungConnectionError.notConnected }
-        try await Self.runHealthProbe(isTerminallyClosed: isTerminallyClosed) {
-            try await SamsungPingProbe.run(on: webSocket)
+        do {
+            guard !isTerminallyClosed() else { throw SamsungConnectionError.notConnected }
+            try await Self.runHealthProbe(isTerminallyClosed: isTerminallyClosed) {
+                try await SamsungPingProbe.run(on: webSocket)
+            }
+            guard self.webSocket === webSocket else { throw CancellationError() }
+            guard !isTerminallyClosed() else { throw SamsungConnectionError.notConnected }
+        } catch SamsungConnectionError.notConnected {
+            liveness.close()
+            throw SamsungConnectionError.notConnected
         }
-        guard self.webSocket === webSocket else { throw CancellationError() }
-        guard !isTerminallyClosed() else { throw SamsungConnectionError.notConnected }
     }
+
+    func peerLiveness() async -> TVPeerLiveness? { liveness }
 
     static func runHealthProbe(
         isTerminallyClosed: @escaping @Sendable () -> Bool = { false },
@@ -279,13 +302,11 @@ actor SamsungCommandTransport: SamsungTransporting {
 
     func disconnect() async {
         disconnectCurrentSocket()
-        await appQuery.reset()
     }
 
     func disconnect(attemptID: SamsungConnectionAttemptID) async {
         guard attempts.isCurrent(attemptID) else { return }
         disconnectCurrentSocket()
-        await appQuery.reset()
     }
 
     private func waitForPairingToken(
@@ -341,14 +362,14 @@ actor SamsungCommandTransport: SamsungTransporting {
         let oldQuery = appQuery
         appQuery = SamsungAppListQuery()
         Task { await oldQuery.receive(.failure(CancellationError())) }
-        socketGeneration = UUID()
+        liveness?.close()
+        liveness = nil
         appReadTask?.cancel()
         appReadTask = nil
         attempts.invalidate()
         webSocket?.cancel(with: .goingAway, reason: nil)
         session?.invalidateAndCancel()
         webSocket = nil
-        trustDelegate = nil
         session = nil
     }
 }

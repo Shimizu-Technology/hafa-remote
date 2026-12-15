@@ -266,6 +266,10 @@ actor SamsungPairingCoordinator: SamsungPairingCoordinating {
         try await transport.checkConnection()
     }
 
+    func peerLiveness() async -> TVPeerLiveness? {
+        await transport.peerLiveness()
+    }
+
     func forget(addressText: String) async throws {
         try await forget(addressText: addressText, reportedDeviceID: nil)
     }
@@ -313,12 +317,16 @@ actor SamsungPairingCoordinator: SamsungPairingCoordinating {
     func sessionObservation() async throws -> TVSessionObservation? {
         guard let activeTV else { return nil }
         let info = try await deviceInfoProvider.fetchDeviceInfo(at: activeTV.address)
+        try Task.checkCancellation()
         guard info.reportedDeviceID == activeTV.reportedDeviceID else {
             throw TVDriverError.savedDeviceIdentityMismatch
         }
+        guard let currentTV = self.activeTV, currentTV.stableDeviceKey == activeTV.stableDeviceKey else {
+            throw CancellationError()
+        }
         return TVSessionObservation(
-            stableDeviceKey: activeTV.stableDeviceKey, powerState: info.powerState,
-            protocolReportedCapabilities: activeTV.capabilities)
+            stableDeviceKey: currentTV.stableDeviceKey, powerState: info.powerState,
+            protocolReportedCapabilities: currentTV.capabilities)
     }
 
     func disconnect() async {

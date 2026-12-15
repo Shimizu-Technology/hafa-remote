@@ -206,18 +206,8 @@ struct HomeView: View {
             scenePhaseEvents.continuation.yield(phase)
         }
         .task {
-            for await phase in scenePhaseEvents.stream {
-                switch phase {
-                case .background:
-                    addressRecovery.cancel()
-                    await session.applicationDidEnterBackground()
-                case .active:
-                    await session.applicationWillEnterForeground()
-                case .inactive:
-                    break
-                @unknown default:
-                    break
-                }
+            await scenePhaseEvents.consume(session: session) {
+                addressRecovery.cancel()
             }
         }
     }
@@ -1554,12 +1544,30 @@ final class SavedTVAddressRecoveryCoordinator {
     }
 }
 
-private struct ScenePhaseEvents {
-    let stream: AsyncStream<ScenePhase>
+struct ScenePhaseEvents {
+    private let stream: AsyncStream<ScenePhase>
     let continuation: AsyncStream<ScenePhase>.Continuation
 
     init() {
         (stream, continuation) = AsyncStream.makeStream()
+    }
+
+    @MainActor
+    func consume(session: RemoteSessionStore, onBackground: () -> Void) async {
+        for await phase in stream {
+            guard !Task.isCancelled else { return }
+            switch phase {
+            case .background:
+                onBackground()
+                await session.applicationDidEnterBackground()
+            case .active:
+                await session.applicationWillEnterForeground()
+            case .inactive:
+                break
+            @unknown default:
+                break
+            }
+        }
     }
 }
 
