@@ -30,7 +30,7 @@
             let holdTime: ContinuousClock.Instant? = tracesHolds ? .now : nil
             let driver = ConvenienceUIFixtureDriver(
                 brand: brand, negotiated: negotiated, television: television, probe: probe,
-                tracesHolds: tracesHolds)
+                tracesHolds: tracesHolds, slowCatalog: arguments.contains("-convenience-slow-apps"))
             self.driver = driver
             let clock: any RemoteSessionClock =
                 tracesHolds ? HoldFixtureClock() : ContinuousRemoteSessionClock()
@@ -169,19 +169,22 @@
         let probe: ConvenienceUIProbe
         private var television: ConnectedTV
         private let tracesHolds: Bool
+        /// Holds the app list past an ordinary key's three-second limit, as a slow TV can.
+        private let slowCatalog: Bool
         private var commands: [RemoteCommand] = []
         private var didPark: Set<RemoteCommand> = []
         private var parkedWrite: CheckedContinuation<Void, Never>?
 
         init(
             brand: TVBrand, negotiated: Bool, television: ConnectedTV, probe: ConvenienceUIProbe,
-            tracesHolds: Bool
+            tracesHolds: Bool, slowCatalog: Bool = false
         ) {
             self.brand = brand
             self.negotiated = negotiated
             self.television = television
             self.probe = probe
             self.tracesHolds = tracesHolds
+            self.slowCatalog = slowCatalog
         }
         nonisolated static func television(brand: TVBrand, identity: String, negotiated: Bool) -> ConnectedTV
         {
@@ -240,6 +243,7 @@
             switch request {
             case .apps:
                 await record("request:apps")
+                if slowCatalog { try await Task.sleep(for: .seconds(5)) }
                 guard negotiated else { throw TVConvenienceError.unavailable }
                 if brand == .sony { return .apps(TVAppShortcut.sonyConfiguredLinks) }
                 return .apps([

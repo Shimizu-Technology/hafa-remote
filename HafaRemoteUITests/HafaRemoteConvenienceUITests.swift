@@ -80,6 +80,27 @@ final class HafaRemoteConvenienceUITests: XCTestCase {
         attach(app, name: "Samsung-pad-and-volume-hold-release")
     }
 
+    /// A slow app list keeps its own section busy; remote keys still reach the TV at once and the
+    /// session stays connected (the list outlasts an ordinary key's three-second limit).
+    @MainActor
+    func testKeysStayUsableWhileAppListLoadsSlowly() {
+        let app = launch(extra: ["-convenience-slow-apps"])
+        openMore(app)
+        assertTrace("request:apps", in: app)
+        XCTAssertTrue(app.staticTexts["Loading apps…"].waitForExistence(timeout: 3))
+        let channelUp = app.buttons["convenience-channelUp"]
+        reveal(channelUp, in: app)
+        XCTAssertTrue(channelUp.isEnabled)
+        let pressed = Date()
+        channelUp.tap()
+        assertTrace("command:channelUp", in: app)
+        XCTAssertLessThan(Date().timeIntervalSince(pressed), 2.5, "The key waited behind the app list")
+        // The list finishes later and the screen never shows the disconnected notice.
+        let video = app.buttons["availableApp-Synthetic Video"]
+        reveal(video, in: app)
+        XCTAssertFalse(app.staticTexts["Reconnect to use these controls."].exists)
+    }
+
     @MainActor
     func testSamsungFavoritesStayWithTheirTVAndStarDoesNotLaunch() {
         let app = launch()
