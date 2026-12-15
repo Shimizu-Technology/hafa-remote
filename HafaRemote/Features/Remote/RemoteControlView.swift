@@ -20,6 +20,7 @@ struct RemoteControlView: View {
     let powerOnFailureText: String
     let powerOffFailureText: String
     var convenienceContext: RemoteConvenienceContext? = nil
+    var showTVs: (@MainActor () -> Void)? = nil
     let action: @MainActor @Sendable (RemoteCommand) async -> Void
     let textAction: @MainActor @Sendable (RemoteTextInput) async throws -> Void
     let powerOnAction: @MainActor @Sendable () async throws -> Void
@@ -27,7 +28,7 @@ struct RemoteControlView: View {
     let retry: @MainActor @Sendable () async -> Void
     let showTVSetup: @MainActor @Sendable () -> Void
 
-    @State private var usesSwipeNavigation = false
+    @AppStorage("remoteUsesSwipeNavigation") private var usesSwipeNavigation = false
     @State private var isConfirmingPowerOff = false
     @State private var isShowingKeyboard = false
     @State private var isPoweringOnTV = false
@@ -37,6 +38,10 @@ struct RemoteControlView: View {
     @State private var powerOnTask: Task<Void, Never>?
     @State private var powerOffTask: Task<Void, Never>?
     @State private var powerFailure: PowerFailure?
+    @State private var reconnectIsSlow = false
+
+    /// How long a routine reconnect stays a quiet header status before recovery actions appear.
+    static let quietReconnectWindow: Duration = .seconds(3)
 
     /// Builds the adaptive connected or recovery remote surface.
     var body: some View {
@@ -44,69 +49,33 @@ struct RemoteControlView: View {
             HafaTheme.canvas
                 .ignoresSafeArea()
 
-            ScrollView {
-                VStack(spacing: dynamicTypeSize.isAccessibilitySize ? 24 : 18) {
-                    remoteHeader
-                    if isConnected, powerState == .standby {
-                        standbyStatus
-                    }
-                    if !isConnected {
-                        if isReconnecting {
-                            recoveryStatus
-                        }
-                        if !isAwaitingApproval { recoveryControls }
-                    }
-                    if capabilities.contains(.navigation) {
-                        if usesSwipeNavigation {
-                            RemoteSwipeControl(isEnabled: canControlTV, action: action)
-                                .id(convenienceContext?.stableDeviceKey ?? tvName)
-                        } else {
-                            navigationControls
-                        }
-                    }
-                    if capabilities.contains(.volume) || capabilities.contains(.mute) {
-                        volumeControls
-                    }
-                    if capabilities.contains(.navigation) {
-                        Picker("Navigation mode", selection: $usesSwipeNavigation) {
-                            Text("Buttons").tag(false)
-                            Text("Swipe").tag(true)
-                        }
-                        .pickerStyle(.segmented)
-                        .frame(minHeight: 44)
-                        .accessibilityIdentifier("navigationModePicker")
-                        utilityControls
-                    }
-                    if capabilities.contains(.playback) {
-                        playbackControls
-                    }
-                    if capabilities.contains(.textInput) {
-                        textControls
-                    }
-                    if let convenienceContext {
-                        NavigationLink {
-                            RemoteConveniencesView(
-                                context: convenienceContext, capabilities: capabilities,
-                                isConnected: canControlTV, send: action
-                            )
-                            .id(convenienceContext.stableDeviceKey)
-                        } label: {
-                            Label("More Controls & Favorites", systemImage: "slider.horizontal.3")
-                                .frame(maxWidth: .infinity, minHeight: 44)
-                        }
-                        .buttonStyle(.bordered)
-                        .accessibilityIdentifier("remoteMoreControls")
-                    }
+            // The remote is one fixed surface whenever it fits; scrolling is only a fallback
+            // for large text sizes and small screens with a recovery card showing.
+            ViewThatFits(in: .vertical) {
+                ForEach(Self.padSizes(isAccessibilitySize: dynamicTypeSize.isAccessibilitySize), id: \.self) {
+                    remoteSurface(padSize: $0)
+                        .frame(maxHeight: .infinity)
                 }
-                .padding(.horizontal, 20)
-                .padding(.top, 8)
-                .padding(.bottom, 20)
+                ScrollView {
+                    remoteSurface(padSize: dynamicTypeSize.isAccessibilitySize ? 360 : 330)
+                }
+                .scrollBounceBehavior(.basedOnSize)
             }
-            .scrollBounceBehavior(.basedOnSize)
         }
         .tint(HafaTheme.accent)
         .navigationTitle("Remote")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .principal) { tvSwitcher }
+            ToolbarItem(placement: .topBarTrailing) { powerButton }
+        }
+        .task(id: isReconnecting && !isConnected && !isAwaitingApproval) {
+            reconnectIsSlow = false
+            guard isReconnecting, !isConnected, !isAwaitingApproval else { return }
+            try? await Task.sleep(for: Self.quietReconnectWindow)
+            guard !Task.isCancelled else { return }
+            reconnectIsSlow = true
+        }
         .onChange(of: isConnected) { wasConnected, isConnected in
             if isConnected, !isPoweringOnTV {
                 if powerFailure?.operation == .powerOn {
@@ -173,144 +142,164 @@ struct RemoteControlView: View {
         }
     }
 
-    private var remoteHeader: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 14) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(tvName)
-                        .font(.title2.weight(.semibold))
-                        .foregroundStyle(HafaTheme.primaryText)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("remoteTVName")
+    /// Pad diameters tried from largest to smallest before the remote falls back to scrolling,
+    /// so smaller iPhones keep every control on one screen.
+    static func padSizes(isAccessibilitySize: Bool) -> [CGFloat] {
+        isAccessibilitySize ? [360] : [330, 290, 250, 220]
+    }
 
-                    Text(modelName)
-                        .font(.subheadline)
-                        .foregroundStyle(HafaTheme.secondaryText)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                Spacer(minLength: 8)
-
-                Button {
-                    if offersPowerOff {
-                        isConfirmingPowerOff = true
-                    } else {
-                        powerOnTV()
-                    }
-                } label: {
-                    Group {
-                        if isPoweringOnTV || isPoweringOffTV {
-                            ProgressView()
-                                .tint(HafaTheme.accent)
-                        } else {
-                            Image(systemName: "power")
-                                .font(.system(size: 18, weight: .semibold))
-                        }
-                    }
-                    .frame(width: 46, height: 46)
-                }
-                .buttonStyle(RemoteControlButtonStyle(role: offersPowerOff ? .destructive : nil))
-                .tint(offersPowerOff ? .red : HafaTheme.accent)
-                .disabled(
-                    isPoweringOnTV || isPoweringOffTV || isAwaitingApproval
-                        || (offersPowerOff && !capabilities.contains(.powerOff))
-                        || (!offersPowerOff && !canOfferPowerOn)
-                )
-                .accessibilityLabel(
-                    powerAccessibilityLabel
-                )
-                .accessibilityHint(powerAccessibilityHint)
-                .accessibilityIdentifier(offersPowerOff ? "remote-powerOff" : "remote-powerOn")
+    /// Navigation leads, the everyday buttons sit under it, and volume stays nearest the thumb.
+    private func remoteSurface(padSize: CGFloat) -> some View {
+        VStack(spacing: dynamicTypeSize.isAccessibilitySize ? 24 : 20) {
+            statusBanner
+            if capabilities.contains(.navigation) {
+                // Spare height centers the pad and keeps the button rows near the thumb.
+                navigationArea(padSize: padSize)
+                    .frame(maxHeight: .infinity)
+                utilityControls
             }
+            if capabilities.contains(.playback) {
+                playbackControls
+            }
+            if capabilities.contains(.volume) || capabilities.contains(.mute) {
+                volumeControls
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, dynamicTypeSize.isAccessibilitySize ? 20 : 8)
+        .padding(.bottom, 16)
+        .frame(maxWidth: 440)
+        .frame(maxWidth: .infinity)
+    }
 
-            if isConnected, powerState == .unknown, canPowerOnTV {
-                Button("Screen dark? Turn On TV", systemImage: "power") { powerOnTV() }
-                    .font(.subheadline)
-                    .frame(minHeight: 44)
-                    .disabled(isPoweringOnTV || isPoweringOffTV)
-                    .accessibilityHint("TV power is unknown. Sends an explicit power-on action.")
-                    .accessibilityIdentifier("remote-explicitPowerOn")
+    /// Shows only the state that needs a decision; a routine reconnect stays in the header.
+    @ViewBuilder
+    private var statusBanner: some View {
+        if isAwaitingApproval {
+            recoveryStatus
+        } else if isConnected, powerState == .standby {
+            standbyStatus
+        } else if !isConnected, !isReconnecting || reconnectIsSlow {
+            VStack(spacing: 12) {
+                if isReconnecting { recoveryStatus }
+                recoveryControls
+            }
+        } else if isConnected, powerState == .unknown, canPowerOnTV {
+            Button("Screen dark? Turn On TV", systemImage: "power") { powerOnTV() }
+                .font(.subheadline)
+                .frame(minHeight: 44)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .disabled(isPoweringOnTV || isPoweringOffTV)
+                .accessibilityHint("TV power is unknown. Sends an explicit power-on action.")
+                .accessibilityIdentifier("remote-explicitPowerOn")
+        }
+    }
+
+    /// The TV name doubles as the switcher, with its live connection state underneath.
+    private var tvSwitcher: some View {
+        VStack(spacing: 1) {
+            if let showTVs {
+                Button {
+                    showTVs()
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(tvName)
+                            .lineLimit(1)
+                            .accessibilityIdentifier("remoteTVName")
+                        Image(systemName: "chevron.down")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(HafaTheme.secondaryText)
+                    }
+                    .font(.headline)
+                    .foregroundStyle(HafaTheme.primaryText)
+                    .frame(minHeight: 28)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(tvName)
+                .accessibilityHint("Shows saved TVs, rooms, editing, and Add TV")
+                .accessibilityIdentifier("myTVsButton")
+            } else {
+                Text(tvName)
+                    .font(.headline)
+                    .foregroundStyle(HafaTheme.primaryText)
+                    .lineLimit(1)
+                    .accessibilityIdentifier("remoteTVName")
             }
 
             Label(powerStatusLabel, systemImage: statusSymbol)
-                .font(.caption.weight(.semibold))
+                .font(.caption2.weight(.semibold))
                 .foregroundStyle(isConnected && powerState != .standby ? HafaTheme.accent : HafaTheme.warning)
                 .labelStyle(.titleAndIcon)
+                .lineLimit(1)
                 .accessibilityIdentifier("remoteConnectionStatus")
         }
-        .padding(16)
-        .background(HafaTheme.surface, in: RoundedRectangle(cornerRadius: 24))
+        .frame(maxWidth: 240)
     }
 
-    private var navigationControls: some View {
-        VStack(spacing: 8) {
-            RemoteControlButton(
-                command: .up,
-                systemImage: "chevron.up",
-                accessibilityLabel: "Navigate up",
-                accessibilityHint: "Moves focus up. Hold to repeat.",
-                isEnabled: canControlTV,
-                size: dynamicTypeSize.isAccessibilitySize ? 64 : 56,
-                repeatsWhileHeld: true,
-                action: action
-            )
-
-            HStack(spacing: 8) {
-                RemoteControlButton(
-                    command: .left,
-                    systemImage: "chevron.left",
-                    accessibilityLabel: "Navigate left",
-                    accessibilityHint: "Moves focus left. Hold to repeat.",
-                    isEnabled: canControlTV,
-                    size: dynamicTypeSize.isAccessibilitySize ? 64 : 56,
-                    repeatsWhileHeld: true,
-                    action: action
-                )
-
-                RemoteControlButton(
-                    command: .select,
-                    systemImage: "circle.inset.filled",
-                    accessibilityLabel: "Select",
-                    accessibilityHint: "Activates the focused item.",
-                    isEnabled: canControlTV,
-                    size: dynamicTypeSize.isAccessibilitySize ? 76 : 72,
-                    title: "OK",
-                    isPrimary: true,
-                    action: action
-                )
-
-                RemoteControlButton(
-                    command: .right,
-                    systemImage: "chevron.right",
-                    accessibilityLabel: "Navigate right",
-                    accessibilityHint: "Moves focus right. Hold to repeat.",
-                    isEnabled: canControlTV,
-                    size: dynamicTypeSize.isAccessibilitySize ? 64 : 56,
-                    repeatsWhileHeld: true,
-                    action: action
-                )
+    private var powerButton: some View {
+        Button {
+            if offersPowerOff {
+                isConfirmingPowerOff = true
+            } else {
+                powerOnTV()
             }
+        } label: {
+            Group {
+                if isPoweringOnTV || isPoweringOffTV {
+                    ProgressView()
+                } else {
+                    Image(systemName: "power")
+                        .font(.body.weight(.semibold))
+                }
+            }
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .foregroundStyle(offersPowerOff ? Color.red : HafaTheme.accent)
+        .disabled(
+            isPoweringOnTV || isPoweringOffTV || isAwaitingApproval
+                || (offersPowerOff && !capabilities.contains(.powerOff))
+                || (!offersPowerOff && !canOfferPowerOn)
+        )
+        .accessibilityLabel(powerAccessibilityLabel)
+        .accessibilityHint(powerAccessibilityHint)
+        .accessibilityIdentifier(offersPowerOff ? "remote-powerOff" : "remote-powerOn")
+    }
 
-            RemoteControlButton(
-                command: .down,
-                systemImage: "chevron.down",
-                accessibilityLabel: "Navigate down",
-                accessibilityHint: "Moves focus down. Hold to repeat.",
-                isEnabled: canControlTV,
-                size: dynamicTypeSize.isAccessibilitySize ? 64 : 56,
-                repeatsWhileHeld: true,
-                action: action
+    /// The circular pad or the swipe surface, with a corner switch between them.
+    private func navigationArea(padSize: CGFloat) -> some View {
+        ZStack(alignment: .topTrailing) {
+            Group {
+                if usesSwipeNavigation {
+                    RemoteSwipeControl(isEnabled: canControlTV, action: action)
+                        .id(convenienceContext?.stableDeviceKey ?? tvName)
+                } else {
+                    DirectionPad(isEnabled: canControlTV, action: action)
+                }
+            }
+            .frame(maxWidth: padSize)
+            .frame(maxWidth: .infinity)
+
+            Button {
+                usesSwipeNavigation.toggle()
+            } label: {
+                Image(systemName: usesSwipeNavigation ? "circle.grid.cross" : "hand.draw")
+                    .font(.body.weight(.semibold))
+                    .remoteSymbolSizeLimit()
+                    .foregroundStyle(HafaTheme.secondaryText)
+                    .frame(width: 38, height: 38)
+                    .background(HafaTheme.surface, in: Circle())
+                    .overlay { Circle().strokeBorder(HafaTheme.controlBorder.opacity(0.6), lineWidth: 1) }
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel(usesSwipeNavigation ? "Use direction buttons" : "Use swipe pad")
+            .accessibilityHint(
+                "Switches how you move around the TV screen. Hafa Remote remembers your choice."
             )
+            .accessibilityIdentifier("navigationModeToggle")
         }
-        .padding(12)
-        .background(HafaTheme.surface, in: RoundedRectangle(cornerRadius: 28))
-        .overlay {
-            RoundedRectangle(cornerRadius: 28)
-                .strokeBorder(HafaTheme.controlBorder, lineWidth: 1)
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Navigation controls")
-        .accessibilityIdentifier("remoteNavigationGroup")
     }
 
     private var recoveryControls: some View {
@@ -408,134 +397,76 @@ struct RemoteControlView: View {
         )
     }
 
+    /// Back and Home sit directly under navigation, with typing and extra controls beside them.
     private var utilityControls: some View {
-        HStack(spacing: 18) {
-            labeledControl(
-                command: .back,
-                systemImage: "arrow.uturn.backward",
-                label: "Back",
-                hint: "Returns to the previous TV screen."
-            )
-            labeledControl(
-                command: .home,
-                systemImage: "house.fill",
-                label: "Home",
-                hint: "Opens the TV home screen."
-            )
-        }
-    }
-
-    private var volumeControls: some View {
-        controlGroup(title: "Volume") {
-            if dynamicTypeSize.isAccessibilitySize {
-                VStack(spacing: 16) {
-                    if capabilities.contains(.volume) {
-                        accessibleVolumeRow(
-                            .volumeDown, image: "speaker.minus.fill", label: "Down",
-                            accessibilityLabel: "Volume down", hint: "Lowers volume. Hold to repeat.",
-                            repeats: true
+        HStack(alignment: .top, spacing: 12) {
+            captionedControl("Back") {
+                circleControl(
+                    .back, image: "arrow.uturn.backward", label: "Back",
+                    hint: "Returns to the previous TV screen.")
+            }
+            captionedControl("Home") {
+                circleControl(.home, image: "house.fill", label: "Home", hint: "Opens the TV home screen.")
+            }
+            if capabilities.contains(.textInput) {
+                captionedControl("Keyboard") { keyboardControl }
+            }
+            if let convenienceContext {
+                captionedControl("More") {
+                    NavigationLink {
+                        RemoteConveniencesView(
+                            context: convenienceContext, capabilities: capabilities,
+                            isConnected: canControlTV, send: action
                         )
+                        .id(convenienceContext.stableDeviceKey)
+                    } label: {
+                        Image(systemName: "square.grid.2x2")
+                            .font(.title3.weight(.semibold))
+                            .remoteSymbolSizeLimit()
+                            .frame(width: controlSize, height: controlSize)
                     }
-                    if capabilities.contains(.mute) {
-                        accessibleVolumeRow(
-                            .mute, image: "speaker.slash.fill", label: "Mute",
-                            accessibilityLabel: "Mute", hint: "Toggles mute."
-                        )
-                    }
-                    if capabilities.contains(.volume) {
-                        accessibleVolumeRow(
-                            .volumeUp, image: "speaker.plus.fill", label: "Up",
-                            accessibilityLabel: "Volume up", hint: "Raises volume. Hold to repeat.",
-                            repeats: true
-                        )
-                    }
+                    .buttonStyle(RemoteControlButtonStyle(shape: .circle))
+                    .accessibilityLabel("More Controls & Favorites")
+                    .accessibilityHint("Inputs, channels, and favorite apps for this TV.")
+                    .accessibilityIdentifier("remoteMoreControls")
                 }
-            } else {
-                regularVolumeControls
             }
         }
-    }
-
-    private var regularVolumeControls: some View {
-        HStack(spacing: 18) {
-            if capabilities.contains(.volume) {
-                labeledControl(
-                    command: .volumeDown,
-                    systemImage: "speaker.minus.fill",
-                    label: "Down",
-                    hint: "Lowers volume. Hold to repeat.",
-                    accessibilityLabel: "Volume down",
-                    repeats: true
-                )
-            }
-            if capabilities.contains(.mute) {
-                labeledControl(
-                    command: .mute,
-                    systemImage: "speaker.slash.fill",
-                    label: "Mute",
-                    hint: "Toggles mute."
-                )
-            }
-            if capabilities.contains(.volume) {
-                labeledControl(
-                    command: .volumeUp,
-                    systemImage: "speaker.plus.fill",
-                    label: "Up",
-                    hint: "Raises volume. Hold to repeat.",
-                    accessibilityLabel: "Volume up",
-                    repeats: true
-                )
-            }
-        }
-    }
-
-    private func accessibleVolumeRow(
-        _ command: RemoteCommand, image: String, label: String,
-        accessibilityLabel: String, hint: String, repeats: Bool = false
-    ) -> some View {
-        HStack(spacing: 16) {
-            Text(label)
-                .font(.caption)
-                .foregroundStyle(HafaTheme.secondaryText)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityHidden(true)
-            Spacer(minLength: 8)
-            RemoteControlButton(
-                command: command, systemImage: image,
-                accessibilityLabel: accessibilityLabel, accessibilityHint: hint,
-                isEnabled: canControlTV, size: 96, repeatsWhileHeld: repeats, action: action
-            )
-        }
-        .frame(maxWidth: .infinity)
     }
 
     private var playbackControls: some View {
-        controlGroup(title: "Playback") {
-            HStack(spacing: 8) {
-                compactControl(
-                    .rewind,
-                    image: "backward.fill",
-                    label: "Rewind",
-                    size: 52
-                )
-                compactControl(
-                    .play,
-                    image: "play.fill",
-                    label: "Play",
-                    size: 52
-                )
-                compactControl(
-                    .pause,
-                    image: "pause.fill",
-                    label: "Pause",
-                    size: 52
-                )
-                compactControl(
-                    .fastForward,
-                    image: "forward.fill",
-                    label: "Fast forward",
-                    size: 52
-                )
+        HStack(spacing: 12) {
+            playbackControl(.rewind, image: "backward.fill", label: "Rewind")
+            playbackControl(.play, image: "play.fill", label: "Play")
+            playbackControl(.pause, image: "pause.fill", label: "Pause")
+            playbackControl(.fastForward, image: "forward.fill", label: "Fast forward")
+        }
+    }
+
+    /// A single rocker for volume, like a physical remote, with Mute beside it.
+    private var volumeControls: some View {
+        HStack(spacing: 12) {
+            if capabilities.contains(.volume) {
+                HStack(spacing: 0) {
+                    volumeStep(
+                        .volumeDown, image: "speaker.minus.fill", label: "Volume down",
+                        hint: "Lowers volume. Hold to repeat.")
+                    Rectangle()
+                        .fill(HafaTheme.controlBorder.opacity(0.45))
+                        .frame(width: 1, height: controlSize * 0.5)
+                        .accessibilityHidden(true)
+                    volumeStep(
+                        .volumeUp, image: "speaker.plus.fill", label: "Volume up",
+                        hint: "Raises volume. Hold to repeat.")
+                }
+                .background(HafaTheme.surface, in: Capsule())
+                .clipShape(Capsule())
+                .overlay { Capsule().strokeBorder(HafaTheme.controlBorder, lineWidth: 1) }
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("Volume")
+            }
+            if capabilities.contains(.mute) {
+                circleControl(.mute, image: "speaker.slash.fill", label: "Mute", hint: "Toggles mute.")
             }
         }
     }
@@ -546,99 +477,78 @@ struct RemoteControlView: View {
         } label: {
             Image(systemName: "keyboard")
                 .font(.title3.weight(.semibold))
-                .frame(width: 52, height: 52)
-                .contentShape(RoundedRectangle(cornerRadius: 18))
+                .remoteSymbolSizeLimit()
+                .frame(width: controlSize, height: controlSize)
         }
-        .buttonStyle(RemoteControlButtonStyle())
-        .tint(HafaTheme.accent)
+        .buttonStyle(RemoteControlButtonStyle(shape: .circle))
         .disabled(!canControlTV)
         .accessibilityLabel("Keyboard")
         .accessibilityHint("Opens text entry. Focus a text field on the TV first.")
         .accessibilityIdentifier("remote-keyboard")
     }
 
-    private var textControls: some View {
-        HStack(spacing: 12) {
-            keyboardControl
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Keyboard")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(HafaTheme.primaryText)
-                Text("Focus a text field on your TV first.")
-                    .font(.caption)
-                    .foregroundStyle(HafaTheme.secondaryText)
-            }
-            .accessibilityHidden(true)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 14)
-    }
+    private var controlSize: CGFloat { dynamicTypeSize.isAccessibilitySize ? 72 : 56 }
 
-    private func controlGroup<Content: View>(
-        title: String,
-        @ViewBuilder content: () -> Content
+    private func captionedControl<Content: View>(
+        _ caption: String, @ViewBuilder content: () -> Content
     ) -> some View {
-        VStack(spacing: 12) {
-            Text(title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(HafaTheme.secondaryText)
-                .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(spacing: 6) {
             content()
-                .frame(maxWidth: .infinity)
-        }
-        .padding(14)
-        .background(HafaTheme.surface, in: RoundedRectangle(cornerRadius: 24))
-    }
-
-    private func labeledControl(
-        command: RemoteCommand,
-        systemImage: String,
-        label: String,
-        hint: String,
-        accessibilityLabel: String? = nil,
-        repeats: Bool = false
-    ) -> some View {
-        VStack(spacing: 7) {
-            RemoteControlButton(
-                command: command,
-                systemImage: systemImage,
-                accessibilityLabel: accessibilityLabel ?? label,
-                accessibilityHint: hint,
-                isEnabled: canControlTV,
-                repeatsWhileHeld: repeats,
-                action: action
-            )
-            Text(label)
-                .font(.caption)
+            Text(caption)
+                .font(.caption2)
                 .foregroundStyle(HafaTheme.secondaryText)
+                .lineLimit(2)
+                .minimumScaleFactor(0.7)
+                .multilineTextAlignment(.center)
                 .accessibilityHidden(true)
         }
         .frame(maxWidth: .infinity)
     }
 
-    private func compactControl(
-        _ command: RemoteCommand,
-        image: String,
-        label: String,
-        size: CGFloat = 56
+    private func circleControl(
+        _ command: RemoteCommand, image: String, label: String, hint: String
     ) -> some View {
+        RemoteControlButton(
+            command: command,
+            systemImage: image,
+            accessibilityLabel: label,
+            accessibilityHint: hint,
+            isEnabled: canControlTV,
+            size: controlSize,
+            shape: .circle,
+            action: action
+        )
+    }
+
+    private func playbackControl(_ command: RemoteCommand, image: String, label: String) -> some View {
         RemoteControlButton(
             command: command,
             systemImage: image,
             accessibilityLabel: label,
             accessibilityHint: "Sends \(label.lowercased()) to the active TV app.",
             isEnabled: canControlTV,
-            size: size,
+            size: dynamicTypeSize.isAccessibilitySize ? 64 : 50,
+            shape: .circle,
             action: action
         )
+        .frame(maxWidth: .infinity)
     }
 
-    private func send(_ command: RemoteCommand) {
-        guard canControlTV else { return }
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        Task { @MainActor in
-            await action(command)
-        }
+    private func volumeStep(
+        _ command: RemoteCommand, image: String, label: String, hint: String
+    ) -> some View {
+        RemoteControlButton(
+            command: command,
+            systemImage: image,
+            accessibilityLabel: label,
+            accessibilityHint: hint,
+            isEnabled: canControlTV,
+            size: controlSize,
+            repeatsWhileHeld: true,
+            shape: .bare,
+            action: action
+        )
+        .frame(maxWidth: .infinity)
     }
 
     private var recoveryMessage: String {
@@ -677,7 +587,9 @@ struct RemoteControlView: View {
         if isConnected {
             switch powerState {
             case .standby: return "TV in standby • Connected"
-            case .unknown: return "Connected • TV power unknown"
+            // Many TVs keep the connection open with the screen off, so "Connected" makes no
+            // claim about the screen; "Screen dark? Turn On TV" covers that case.
+            case .unknown: return statusLabel
             case .on: return statusLabel
             }
         }

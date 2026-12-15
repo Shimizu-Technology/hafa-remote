@@ -60,7 +60,8 @@ struct HomeView: View {
                         stableDeviceKey: tv.stableDeviceKey, brand: tv.brand
                     ) { request in
                         try await session.convenience(request, expectedDeviceKey: tv.stableDeviceKey)
-                    }
+                    },
+                    showTVs: { isShowingMyTVs = true }
                 ) { command in
                     guard isPresentedTVConnected, session.connectedTV?.stableDeviceKey == tv.stableDeviceKey
                     else { return }
@@ -89,9 +90,6 @@ struct HomeView: View {
                 .id(tv.stableDeviceKey)
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) { helpButton }
-                    ToolbarItem(placement: .topBarTrailing) {
-                        myTVsButton
-                    }
                 }
             } else if restoration.isRestoring {
                 restoringState

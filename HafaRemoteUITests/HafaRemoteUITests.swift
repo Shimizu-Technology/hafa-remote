@@ -482,7 +482,7 @@ final class HafaRemoteUITests: XCTestCase {
 
         let connectionStatus = app.staticTexts["remoteConnectionStatus"]
         XCTAssertTrue(connectionStatus.waitForExistence(timeout: 5))
-        XCTAssertEqual(connectionStatus.label, "Connected • TV power unknown")
+        XCTAssertEqual(connectionStatus.label, "Connected")
         XCTAssertFalse(app.buttons["remote-keyboard"].exists)
     }
 
@@ -515,7 +515,7 @@ final class HafaRemoteUITests: XCTestCase {
 
         let connectionStatus = app.staticTexts["remoteConnectionStatus"]
         XCTAssertTrue(connectionStatus.waitForExistence(timeout: 5))
-        XCTAssertEqual(connectionStatus.label, "Connected • TV power unknown")
+        XCTAssertEqual(connectionStatus.label, "Connected")
         XCTAssertFalse(app.buttons["remote-keyboard"].exists)
     }
 
@@ -563,12 +563,13 @@ final class HafaRemoteUITests: XCTestCase {
         app.launchArguments.append("-ui-testing-saved-tvs")
         app.launch()
 
-        let tvName = app.staticTexts["remoteTVName"]
+        // The TV name in the header is also the switcher.
+        let tvName = app.buttons["myTVsButton"]
         XCTAssertTrue(tvName.waitForExistence(timeout: 5))
         XCTAssertEqual(tvName.label, "Living Room TV")
         let status = app.staticTexts["remoteConnectionStatus"]
         expectation(
-            for: NSPredicate(format: "label == 'Connected • TV power unknown'"), evaluatedWith: status)
+            for: NSPredicate(format: "label == 'Connected'"), evaluatedWith: status)
         waitForExpectations(timeout: 15)
 
         let myTVs = app.buttons["myTVsButton"]
@@ -584,7 +585,7 @@ final class HafaRemoteUITests: XCTestCase {
         waitForExpectations(timeout: 5)
         XCTAssertTrue(app.staticTexts["Side Door TV"].waitForExistence(timeout: 5))
         expectation(
-            for: NSPredicate(format: "label == 'Connected • TV power unknown'"), evaluatedWith: status)
+            for: NSPredicate(format: "label == 'Connected'"), evaluatedWith: status)
         waitForExpectations(timeout: 15)
     }
 
@@ -599,7 +600,7 @@ final class HafaRemoteUITests: XCTestCase {
         let status = app.staticTexts["remoteConnectionStatus"]
         XCTAssertTrue(status.waitForExistence(timeout: 5))
         expectation(
-            for: NSPredicate(format: "label == 'Connected • TV power unknown'"), evaluatedWith: status)
+            for: NSPredicate(format: "label == 'Connected'"), evaluatedWith: status)
         waitForExpectations(timeout: 15)
         let completedConnections = app.staticTexts["savedTVCompletedConnections"]
         XCTAssertTrue(completedConnections.waitForExistence(timeout: 5))
@@ -624,7 +625,7 @@ final class HafaRemoteUITests: XCTestCase {
         )
         waitForExpectations(timeout: 10)
         expectation(
-            for: NSPredicate(format: "label == 'Connected • TV power unknown'"), evaluatedWith: status)
+            for: NSPredicate(format: "label == 'Connected'"), evaluatedWith: status)
         waitForExpectations(timeout: 5)
         let select = app.buttons["remote-select"]
         XCTAssertTrue(select.waitForExistence(timeout: 5))
@@ -682,7 +683,7 @@ final class HafaRemoteUITests: XCTestCase {
         wait(for: [removed], timeout: 5)
         XCTAssertTrue(app.buttons["myTVRow-samsung:fixture-samsung"].exists)
         app.buttons["Done"].tap()
-        XCTAssertTrue(app.staticTexts["Connected • TV power unknown"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Connected"].waitForExistence(timeout: 5))
     }
 
     /// Forgetting the active TV skips malformed records and connects a usable fallback.
@@ -706,7 +707,7 @@ final class HafaRemoteUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Side Door TV"].waitForExistence(timeout: 5))
         let status = app.staticTexts["remoteConnectionStatus"]
         expectation(
-            for: NSPredicate(format: "label == 'Connected • TV power unknown'"), evaluatedWith: status)
+            for: NSPredicate(format: "label == 'Connected'"), evaluatedWith: status)
         waitForExpectations(timeout: 15)
     }
 
@@ -813,7 +814,7 @@ final class HafaRemoteUITests: XCTestCase {
                     "Expected either first-run setup or an already paired Q70AA."
                 )
                 XCTAssertTrue(
-                    ["Connected", "Connected • TV power unknown"].contains(existingConnection.label),
+                    existingConnection.label == "Connected",
                     "Expected a connected session; protocol power evidence may be unavailable."
                 )
                 let myTVs = app.buttons["myTVsButton"]
@@ -852,7 +853,7 @@ final class HafaRemoteUITests: XCTestCase {
                 "Expected physical approval to open the connected remote."
             )
             XCTAssertTrue(
-                ["Connected", "Connected • TV power unknown"].contains(connectionStatus.label),
+                connectionStatus.label == "Connected",
                 "Expected a connected session; protocol power evidence may be unavailable."
             )
 
@@ -871,7 +872,7 @@ final class HafaRemoteUITests: XCTestCase {
                 "Expected the saved pairing to restore after relaunch."
             )
             XCTAssertTrue(
-                ["Connected", "Connected • TV power unknown"].contains(restoredStatus.label),
+                restoredStatus.label == "Connected",
                 "Expected a restored connected session; protocol power evidence may be unavailable."
             )
             let restoredSelect = app.buttons["remote-select"]
@@ -917,6 +918,33 @@ final class HafaRemoteUITests: XCTestCase {
         let commandOutput = app.staticTexts["lastRemoteCommand"]
         XCTAssertTrue(commandOutput.waitForExistence(timeout: 5))
         XCTAssertEqual(commandOutput.label, "select")
+    }
+
+    /// Each quarter of the circular pad, including its diagonal edges, sends its own direction.
+    @MainActor
+    func testCircularPadWedgesSendTheirDirections() throws {
+        let app = launchRemoteHarness()
+        let pad = app.otherElements["remoteNavigationGroup"]
+        XCTAssertTrue(pad.waitForExistence(timeout: 5))
+        let commandOutput = app.staticTexts["lastRemoteCommand"]
+        let taps: [(CGVector, String)] = [
+            (CGVector(dx: 0.5, dy: 0.12), "up"),
+            (CGVector(dx: 0.88, dy: 0.5), "right"),
+            (CGVector(dx: 0.5, dy: 0.88), "down"),
+            (CGVector(dx: 0.12, dy: 0.5), "left"),
+            (CGVector(dx: 0.5, dy: 0.5), "select"),
+            // Near the up/left boundary, closer to up.
+            (CGVector(dx: 0.32, dy: 0.2), "up"),
+            // Near the down/right boundary, closer to right.
+            (CGVector(dx: 0.82, dy: 0.66), "right"),
+        ]
+        for (offset, expected) in taps {
+            app.buttons["remote-mute"].tap()
+            pad.coordinate(withNormalizedOffset: offset).tap()
+            let delivered = expectation(
+                for: NSPredicate(format: "label == %@", expected), evaluatedWith: commandOutput)
+            wait(for: [delivered], timeout: 5)
+        }
     }
 
     /// Power is destructive and must never send from an accidental tap.
@@ -1185,7 +1213,11 @@ final class HafaRemoteUITests: XCTestCase {
         let power = app.buttons["remote-powerOn"]
         XCTAssertTrue(power.waitForExistence(timeout: 5))
         XCTAssertTrue(power.isEnabled)
-        XCTAssertTrue(app.buttons["retryConnectionButton"].isEnabled)
+        // A routine reconnect stays a header status at first, so the remote does not jump;
+        // manual recovery appears once the reconnect is slow.
+        let retry = app.buttons["retryConnectionButton"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 8))
+        XCTAssertTrue(retry.isEnabled)
         XCTAssertTrue(app.buttons["remoteTVSetupButton"].isEnabled)
         power.tap()
         let delivered = expectation(

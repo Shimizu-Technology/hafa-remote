@@ -242,6 +242,46 @@ enum RemoteSwipeMapping {
     }
 }
 
+/// Turns one continuous drag into evenly spaced moves, like dragging on a hardware touchpad.
+///
+/// Each `step` of travel along the dominant axis sends one move while the finger is still down;
+/// a short flick that never reaches a full step still sends one move when it ends.
+struct RemoteSwipeProgress: Equatable {
+    static let step: Double = 56
+
+    private var originX: Double = 0
+    private var originY: Double = 0
+    private var movedDuringDrag = false
+
+    mutating func advance(horizontal: Double, vertical: Double) -> [RemoteCommand] {
+        guard horizontal.isFinite, vertical.isFinite else { return [] }
+        var commands: [RemoteCommand] = []
+        while commands.count < 8 {
+            let dx = horizontal - originX
+            let dy = vertical - originY
+            guard max(abs(dx), abs(dy)) >= Self.step,
+                let command = RemoteSwipeMapping.command(horizontal: dx, vertical: dy)
+            else { break }
+            switch command {
+            case .left: originX -= Self.step
+            case .right: originX += Self.step
+            case .up: originY -= Self.step
+            case .down: originY += Self.step
+            default: return commands
+            }
+            commands.append(command)
+        }
+        if !commands.isEmpty { movedDuringDrag = true }
+        return commands
+    }
+
+    mutating func finish(horizontal: Double, vertical: Double) -> RemoteCommand? {
+        defer { self = RemoteSwipeProgress() }
+        guard !movedDuringDrag else { return nil }
+        return RemoteSwipeMapping.command(horizontal: horizontal, vertical: vertical)
+    }
+}
+
 /// Manual endpoints locate a pairing candidate; only authenticated protocol data is identity.
 enum ManualTVTargetFactory {
     static func target(

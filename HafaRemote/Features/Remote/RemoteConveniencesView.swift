@@ -336,13 +336,19 @@ struct RemoteConveniencesView: View {
 
 struct RemoteSwipeControl: View {
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let isEnabled: Bool
     let action: @MainActor @Sendable (RemoteCommand) async -> Void
     @State private var commandTask: Task<Void, Never>?
+    @State private var dragProgress = RemoteSwipeProgress()
+    @State private var stepCount = 0
+
     var body: some View {
-        RoundedRectangle(cornerRadius: 28)
+        RoundedRectangle(cornerRadius: 36)
             .fill(HafaTheme.surface)
+            .overlay {
+                RoundedRectangle(cornerRadius: 36)
+                    .strokeBorder(HafaTheme.controlBorder, lineWidth: 1)
+            }
             .overlay {
                 VStack(spacing: 12) {
                     Image(systemName: "hand.draw").font(.title)
@@ -351,54 +357,64 @@ struct RemoteSwipeControl: View {
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                .foregroundStyle(HafaTheme.primaryText)
+                .foregroundStyle(HafaTheme.secondaryText)
                 .padding()
             }
-            .frame(minHeight: dynamicTypeSize.isAccessibilitySize ? 320 : 210)
-            .contentShape(RoundedRectangle(cornerRadius: 28))
+            .aspectRatio(1, contentMode: .fit)
+            .contentShape(RoundedRectangle(cornerRadius: 36))
             .gesture(
-                DragGesture(minimumDistance: 10).onEnded { value in
-                    if let command = RemoteSwipeMapping.command(
-                        horizontal: value.translation.width, vertical: value.translation.height)
-                    {
-                        send(command)
+                DragGesture(minimumDistance: 8)
+                    .onChanged { value in
+                        for command in dragProgress.advance(
+                            horizontal: value.translation.width, vertical: value.translation.height)
+                        {
+                            send(command)
+                        }
                     }
-                }
+                    .onEnded { value in
+                        if let command = dragProgress.finish(
+                            horizontal: value.translation.width, vertical: value.translation.height)
+                        {
+                            send(command)
+                        }
+                    }
             )
             .simultaneousGesture(TapGesture().onEnded { send(.select) })
+            .sensoryFeedback(.selection, trigger: stepCount)
             .opacity(isEnabled ? 1 : 0.4)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Swipe navigation")
-            .accessibilityHint("Use Buttons for individual accessible direction controls.")
+            .accessibilityHint("Use direction buttons for individual accessible direction controls.")
             .accessibilityAction(named: "Up") { send(.up) }
             .accessibilityAction(named: "Down") { send(.down) }
             .accessibilityAction(named: "Left") { send(.left) }
             .accessibilityAction(named: "Right") { send(.right) }
             .accessibilityAction(named: "Select") { send(.select) }
             .accessibilityIdentifier("remoteSwipeControl")
-            .onDisappear {
-                commandTask?.cancel()
-                commandTask = nil
-            }
+            .onDisappear { stop() }
             .onChange(of: isEnabled) { _, enabled in
-                if !enabled {
-                    commandTask?.cancel()
-                    commandTask = nil
-                }
+                if !enabled { stop() }
             }
             .onChange(of: scenePhase) { _, phase in
-                if phase != .active {
-                    commandTask?.cancel()
-                    commandTask = nil
-                }
+                if phase != .active { stop() }
             }
     }
+
+    /// Queues each move behind the previous one so a fast swipe never reorders or drops steps.
     private func send(_ command: RemoteCommand) {
         guard isEnabled, scenePhase == .active else { return }
-        commandTask?.cancel()
+        stepCount += 1
+        let previous = commandTask
         commandTask = Task { @MainActor in
+            await previous?.value
             guard !Task.isCancelled else { return }
             await action(command)
         }
+    }
+
+    private func stop() {
+        commandTask?.cancel()
+        commandTask = nil
+        dragProgress = RemoteSwipeProgress()
     }
 }

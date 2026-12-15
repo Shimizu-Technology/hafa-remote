@@ -348,6 +348,31 @@ struct RemoteConvenienceTests {
             address: try .init(documentationAddressForTesting: "192.0.2.10"), modelName: "Synthetic Sony",
             firmwareVersion: nil, powerState: .on)
     }
+    @Test("A continuous drag sends one move per step while the finger is down")
+    func continuousSwipeProgress() {
+        var progress = RemoteSwipeProgress()
+        #expect(progress.advance(horizontal: 40, vertical: 2).isEmpty)
+        #expect(progress.advance(horizontal: 60, vertical: 4) == [.right])
+        #expect(progress.advance(horizontal: 100, vertical: 4).isEmpty)
+        #expect(progress.advance(horizontal: 300, vertical: 10) == [.right, .right, .right, .right])
+        // Changing direction mid-drag measures from the last step, not the start.
+        #expect(progress.advance(horizontal: 300, vertical: -60) == [.up])
+        // A drag that already moved does not add a flick when it ends.
+        #expect(progress.finish(horizontal: 300, vertical: -60) == nil)
+        #expect(progress == RemoteSwipeProgress())
+    }
+
+    @Test("A short flick still moves once, and runaway input is bounded")
+    func swipeFlickAndBound() {
+        var flick = RemoteSwipeProgress()
+        #expect(flick.advance(horizontal: 0, vertical: 30).isEmpty)
+        #expect(flick.finish(horizontal: 0, vertical: 30) == .down)
+
+        var runaway = RemoteSwipeProgress()
+        #expect(runaway.advance(horizontal: 10_000, vertical: 0).count == 8)
+        #expect(runaway.advance(horizontal: .infinity, vertical: 0).isEmpty)
+    }
+
     @Test("Swipes produce one dominant-axis D-pad action and reject jitter")
     func swipeMapping() {
         #expect(RemoteSwipeMapping.command(horizontal: 30, vertical: 3) == .right)

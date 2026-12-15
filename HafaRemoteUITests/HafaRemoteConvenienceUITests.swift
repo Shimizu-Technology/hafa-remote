@@ -154,9 +154,10 @@ final class HafaRemoteConvenienceUITests: XCTestCase {
         let app = launch(
             contentSizeCategory: "UICTContentSizeCategoryAccessibilityXXXL",
             extra: ["-convenience-dark", "-convenience-visible-trace"])
-        let picker = app.segmentedControls["navigationModePicker"]
-        reveal(picker, in: app)
-        picker.buttons["Swipe"].tap()
+        let toggle = app.buttons["navigationModeToggle"]
+        reveal(toggle, in: app)
+        XCTAssertEqual(toggle.label, "Use swipe pad")
+        toggle.tap()
         let swipe = app.otherElements["remoteSwipeControl"]
         revealGestureSurface(swipe, in: app)
         XCTAssertTrue(swipe.isHittable)
@@ -175,8 +176,9 @@ final class HafaRemoteConvenienceUITests: XCTestCase {
         assertTrace("command:right", in: app)
         swipe.tap()
         assertTrace("command:select", in: app)
-        reveal(picker, in: app)
-        picker.buttons["Buttons"].tap()
+        reveal(toggle, in: app)
+        XCTAssertEqual(toggle.label, "Use direction buttons")
+        toggle.tap()
         let up = app.buttons["remote-up"]
         reveal(up, in: app, direction: .down)
         up.tap()

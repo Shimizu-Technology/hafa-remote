@@ -5,6 +5,16 @@ import SwiftUI
 /// The iPhone application entry point for Hafa Remote.
 @main
 struct HafaRemoteApp: App {
+    init() {
+        #if DEBUG
+            // UI tests start from the default remote layout instead of a preference an earlier
+            // test left behind on the same simulator.
+            if ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("-ui-testing") }) {
+                UserDefaults.standard.removeObject(forKey: "remoteUsesSwipeNavigation")
+            }
+        #endif
+    }
+
     private var usesInMemoryStore: Bool {
         #if DEBUG
             ProcessInfo.processInfo.arguments.contains("-ui-testing-in-memory-store")
