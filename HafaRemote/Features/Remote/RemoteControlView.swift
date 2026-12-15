@@ -22,6 +22,10 @@ struct RemoteControlView: View {
     let powerOffFailureText: String
     var convenienceContext: RemoteConvenienceContext? = nil
     var showTVs: (@MainActor () -> Void)? = nil
+    /// The offline demo reuses this remote; it shows its simulated screen above the controls,
+    /// takes its own title, and never words a result as reaching a TV.
+    var demoScreen: AnyView? = nil
+    var navigationTitle = "Remote"
     let action: @MainActor @Sendable (RemoteCommand) async -> Void
     let textAction: @MainActor @Sendable (RemoteTextInput) async throws -> Void
     let powerOnAction: @MainActor @Sendable () async throws -> Void
@@ -77,7 +81,7 @@ struct RemoteControlView: View {
             }
         }
         .tint(HafaTheme.accent)
-        .navigationTitle("Remote")
+        .navigationTitle(navigationTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) { tvSwitcher }
@@ -160,6 +164,7 @@ struct RemoteControlView: View {
             SamsungTextInputSheet(
                 tvName: tvName,
                 isConnected: canControlTV,
+                isDemo: demoScreen != nil,
                 send: textAction
             )
         }
@@ -186,6 +191,7 @@ struct RemoteControlView: View {
     /// Navigation leads, the everyday buttons sit under it, and volume stays nearest the thumb.
     private func remoteSurface(padSize: CGFloat) -> some View {
         VStack(spacing: dynamicTypeSize.isAccessibilitySize ? 24 : 20) {
+            demoScreen
             statusBanner
             if capabilities.contains(.navigation) {
                 // Spare height centers the pad and keeps the button rows near the thumb.
@@ -664,7 +670,7 @@ struct RemoteControlView: View {
         if isPoweringOffTV { return "Sending power off…" }
         if isConnected {
             switch powerState {
-            case .standby: return "TV in standby • Connected"
+            case .standby: return "TV in standby • \(statusLabel)"
             // Many TVs keep the connection open with the screen off, so "Connected" makes no
             // claim about the screen; "Screen dark? Turn On TV" covers that case.
             case .unknown: return statusLabel
@@ -945,6 +951,7 @@ private struct SamsungTextInputSheet: View {
 
     let tvName: String
     let isConnected: Bool
+    var isDemo = false
     let send: @MainActor @Sendable (RemoteTextInput) async throws -> Void
 
     @State private var text = ""
@@ -989,7 +996,7 @@ private struct SamsungTextInputSheet: View {
                     )
                 }
 
-                if let resultMessage = delivery.result?.message {
+                if let resultMessage = delivery.result.map({ isDemo ? $0.demoMessage : $0.message }) {
                     Section {
                         Label(resultMessage, systemImage: "info.circle")
                             .foregroundStyle(.secondary)
@@ -1037,7 +1044,8 @@ private struct SamsungTextInputSheet: View {
         .onChange(of: delivery.result) { _, result in
             guard let result else { return }
             UINotificationFeedbackGenerator().notificationOccurred(result.feedbackType)
-            UIAccessibility.post(notification: .announcement, argument: result.message)
+            UIAccessibility.post(
+                notification: .announcement, argument: isDemo ? result.demoMessage : result.message)
         }
         .onDisappear {
             delivery.cancel()
@@ -1063,6 +1071,14 @@ enum SamsungTextDeliveryResult: Equatable {
             "Focus a text field on the TV, then send again. Remote text is unavailable on some secure screens."
         case .failed:
             "Text was not sent. Check the TV connection and try again."
+        }
+    }
+
+    /// The offline demo reports only what happened on this phone.
+    var demoMessage: String {
+        switch self {
+        case .sent: "The demo received your text. Nothing was sent to a TV."
+        case .requiresFocus, .failed: message
         }
     }
 

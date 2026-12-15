@@ -62,30 +62,43 @@ final class HafaRemoteSupportUITests: XCTestCase {
     func testOfflineDemoPowerPlaybackTextAndReentry() {
         let app = launch()
         openDemo(app)
-        tap(app.buttons["demo-right"], in: app)
-        tap(app.buttons["demo-select"], in: app)
+        // The demo is the real remote driving a simulated screen.
+        tap(app.buttons["remote-right"], in: app)
+        tap(app.buttons["remote-select"], in: app)
         assertLabel(app.staticTexts["demoActivity"], contains: "Listen")
-        tap(app.buttons["demo-home"], in: app)
-        tap(app.buttons["demo-volumeUp"], in: app)
+        tap(app.buttons["remote-home"], in: app)
+        tap(app.buttons["remote-volumeUp"], in: app)
         assertLabel(app.staticTexts["demoVolumeState"], contains: "21")
-        tap(app.buttons["demo-mute"], in: app)
+        tap(app.buttons["remote-mute"], in: app)
         assertLabel(app.staticTexts["demoVolumeState"], contains: "muted")
-        tap(app.buttons["demo-play"], in: app)
-        XCTAssertTrue(app.buttons["demo-pause"].waitForExistence(timeout: 3))
-        tap(app.buttons["demo-pause"], in: app)
-        XCTAssertTrue(app.buttons["demo-play"].waitForExistence(timeout: 3))
-        tap(app.buttons["demo-powerOff"], in: app, upward: false)
-        XCTAssertFalse(app.buttons["demo-up"].isEnabled)
-        XCTAssertFalse(app.buttons["demo-select"].isEnabled)
-        tap(app.buttons["demo-powerOn"], in: app)
-        XCTAssertTrue(app.buttons["demo-up"].isEnabled)
-        let field = app.textFields["demoTextField"]
-        tap(field, in: app)
+        tap(app.buttons["remote-play"], in: app)
+        assertLabel(app.staticTexts["demoActivity"], contains: "started")
+        tap(app.buttons["remote-pause"], in: app)
+        assertLabel(app.staticTexts["demoActivity"], contains: "paused")
+        // Power lives in the navigation bar and keeps its confirmation.
+        app.buttons["remote-powerOff"].tap()
+        app.alerts.buttons["Turn Off"].tap()
+        XCTAssertTrue(app.buttons["remote-powerOn"].waitForExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["remote-up"].isEnabled)
+        XCTAssertFalse(app.buttons["remote-select"].isEnabled)
+        app.buttons["remote-powerOn"].tap()
+        XCTAssertTrue(app.buttons["remote-powerOff"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["remote-up"].isEnabled)
+        tap(app.buttons["remote-keyboard"], in: app)
+        let field = app.textFields["remoteTextField"]
+        XCTAssertTrue(field.waitForExistence(timeout: 3))
         field.typeText("Synthetic demo")
-        tap(app.buttons["demoSendTextButton"], in: app)
-        XCTAssertFalse((field.value as? String ?? "").contains("Synthetic demo"))
-        XCTAssertFalse(app.buttons["demoSendTextButton"].isEnabled)
+        app.buttons["sendRemoteTextButton"].tap()
+        let result = app.staticTexts["remoteTextResult"]
+        XCTAssertTrue(result.waitForExistence(timeout: 3))
+        XCTAssertTrue(result.label.contains("Nothing was sent to a TV"))
+        app.navigationBars["TV Keyboard"].buttons["Done"].tap()
         assertLabel(app.staticTexts["demoActivity"], contains: "No text was sent to a TV")
+        // Entered demo text is not kept once the keyboard closes.
+        tap(app.buttons["remote-keyboard"], in: app)
+        XCTAssertTrue(app.textFields["remoteTextField"].waitForExistence(timeout: 3))
+        XCTAssertFalse((app.textFields["remoteTextField"].value as? String ?? "").contains("Synthetic demo"))
+        app.navigationBars["TV Keyboard"].buttons["Done"].tap()
         app.navigationBars["Try the Remote"].buttons["Help"].tap()
         let returnedToHelp = expectation(
             for: NSPredicate(format: "exists == false"),
@@ -100,8 +113,8 @@ final class HafaRemoteSupportUITests: XCTestCase {
             .joined(separator: "; ")
         let visibleVolume = volumeNodes.first(where: { $0.isHittable }) ?? restoredVolume
         XCTAssertTrue(visibleVolume.label.contains("20"), "Visible reentry volume: \(evidence)")
-        XCTAssertTrue(app.buttons["demo-play"].waitForExistence(timeout: 3))
-        XCTAssertTrue(app.buttons["demo-powerOff"].exists)
+        XCTAssertTrue(app.buttons["remote-play"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["remote-powerOff"].exists)
         XCTAssertFalse(app.alerts.firstMatch.exists)
     }
 
@@ -109,7 +122,7 @@ final class HafaRemoteSupportUITests: XCTestCase {
     func testLargestTextSupportControlsRemainReachable() {
         let app = launch(contentSize: "UICTContentSizeCategoryAccessibilityXXXL")
         openDemo(app)
-        for name in ["demo-right", "demo-select", "demo-volumeUp", "demo-play", "demoSendTextButton"] {
+        for name in ["remote-right", "remote-select", "remote-volumeUp", "remote-play", "remote-keyboard"] {
             let button = app.buttons[name]
             reveal(button, in: app)
             XCTAssertGreaterThanOrEqual(button.frame.width, 44)
