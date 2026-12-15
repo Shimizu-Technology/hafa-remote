@@ -447,6 +447,28 @@ struct RemoteSessionControllerTests {
         #expect(published == (fromForeground ? progress : [.connecting] + progress))
     }
 
+    @Test("A pairing that stays busy exhausts the retry budget and stops")
+    func samsungPairingBusyExhaustsRetries() async throws {
+        let tv = try documentationTV(address: "192.0.2.59", reportedDeviceID: "synthetic-pairing-busy-tv")
+        let clock = ManualRemoteSessionClock()
+        let driver = MockRemoteSessionDriver(
+            outcomes: [
+                .failure(.samsungPairingBusy), .failure(.samsungPairingBusy), .failure(.samsungPairingBusy),
+            ])
+        let session = RemoteSessionController(
+            driver: driver, clock: clock,
+            configuration: testConfiguration(reconnectDelays: [.seconds(13), .seconds(17)]))
+        await session.connect(to: tv.connectionTarget)
+        await resume(clock: clock, duration: .seconds(13))
+        await resume(clock: clock, duration: .seconds(17))
+        await waitUntil { await session.state == .failed(.timedOut(.connect)) }
+        // No further retry is scheduled once the budget is spent.
+        let pending = await clock.pendingSleeps
+        #expect(!pending.contains(.seconds(13)) && !pending.contains(.seconds(17)))
+        #expect(await session.state == .failed(.timedOut(.connect)))
+        await session.disconnect()
+    }
+
     @Test("Releasing the controller cancels an in-flight Samsung pong and observation")
     func samsungMonitoringEndsWithController() async throws {
         let tv = try documentationTV(address: "192.0.2.60", reportedDeviceID: "synthetic-monitor-owner-tv")

@@ -1411,7 +1411,8 @@ actor RemoteSessionController {
                         operation: .healthCheck, timeout: Self.peerProbeTimeout, clock: clock
                     ) { try await liveness.checkConnection() }
                 } catch {
-                    guard !Task.isCancelled else { return }
+                    // A released controller no longer owns the socket it was probing.
+                    guard !Task.isCancelled, self != nil else { return }
                     if liveness.expire(ifResponseSequence: latestResponse.sequence) { return }
                 }
                 lastResponse = liveness.lastPeerResponse
