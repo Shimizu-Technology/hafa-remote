@@ -2783,20 +2783,113 @@ struct RemoteSessionControllerTests {
         case timeout, cancelThenTimeout, cancelThenFinish
     }
 
+    enum SamsungWriteKind: String, CaseIterable, Sendable {
+        case launch = "ed.apps.launch"
+        case command = "KEY_UP"
+        case text = "SendInputString"
+    }
+
+    @Test(
+        "Cancelling a caller keeps each started Samsung write owned through completion or recovery",
+        arguments: SamsungWriteKind.allCases, [false, true])
+    func cancelledSamsungWrite(kind: SamsungWriteKind, stalls: Bool) async throws {
+        let tv = try documentationTV(address: "192.0.2.89", reportedDeviceID: "synthetic-samsung-write")
+        let app = try TVAppShortcut(
+            name: "Synthetic", target: .samsung(appID: "synthetic-app", deepLink: false))
+        let driver = SamsungSocketSessionFixture(tv: tv, parkedFrame: kind.rawValue, availableApp: app)
+        let clock = ManualRemoteSessionClock()
+        let session = RemoteSessionController(
+            driver: driver, clock: clock,
+            configuration: testConfiguration(reconnectDelays: [.milliseconds(400)]))
+        await session.connect(to: tv.connectionTarget)
+        let originalScope = try #require(session.writeScope)
+        let request = Task {
+            switch kind {
+            case .launch:
+                _ = try await session.convenience(.launch(app), expectedDeviceKey: tv.stableDeviceKey)
+            case .command: try await session.send(.up, expectedDeviceKey: tv.stableDeviceKey)
+            case .text:
+                try await session.sendText(
+                    RemoteTextInput("Synthetic text"), expectedDeviceKey: tv.stableDeviceKey)
+            }
+        }
+        await waitUntil { await driver.socket.hasParkedWrite }
+        await waitUntil { await clock.pendingSleeps.contains(.seconds(2)) }
+        request.cancel()
+
+        if stalls {
+            await resume(clock: clock, duration: .seconds(2))
+            await waitUntil { await session.state == .reconnecting(attempt: 1) }
+            #expect(!session.submitInput(.left, scope: originalScope))
+            await resume(clock: clock, duration: .milliseconds(400))
+            await waitUntil { session.writeScope != nil }
+            #expect(session.writeScope?.connectionID != originalScope.connectionID)
+            // The abandoned callback remains parked. It cannot hold either serializer.
+            #expect(await driver.socket.hasParkedWrite)
+            #expect(await driver.socket.frames == [kind.rawValue])
+        } else {
+            #expect(await session.state == .connected(tv))
+            #expect(session.submitInput(.select, scope: originalScope))
+            await waitUntil { session.waitingWriteCount == 1 }
+            #expect(await driver.socket.frames == [kind.rawValue])
+            await driver.socket.finishWrite()
+            #expect(session.writeScope == originalScope)
+        }
+
+        let expectedFrames =
+            kind == .text && !stalls
+            ? [kind.rawValue, "SendInputEnd", "KEY_ENTER"] : [kind.rawValue, "KEY_ENTER"]
+        if stalls { try await session.send(.select, expectedDeviceKey: tv.stableDeviceKey) }
+        await waitUntil { await driver.socket.frames == expectedFrames }
+        #expect(await session.state == .connected(tv))
+        await driver.socket.finishWrite()
+        if stalls, kind != .launch {
+            await #expect(throws: RemoteSessionControllerError.timedOut(.send)) { try await request.value }
+        } else {
+            await #expect(throws: CancellationError.self) { try await request.value }
+        }
+        await session.disconnect()
+    }
+
+    @Test("An expired convenience reports that it was never sent and leaves the session connected")
+    func staleConvenienceReportsExpiry() async throws {
+        let tv = try documentationTV(address: "192.0.2.89", reportedDeviceID: "synthetic-samsung-expiry")
+        let app = try TVAppShortcut(
+            name: "Synthetic", target: .samsung(appID: "synthetic-app", deepLink: false))
+        let driver = SamsungSocketSessionFixture(tv: tv, parkedFrame: "KEY_UP", availableApp: app)
+        let now = ManualInputTime()
+        let session = RemoteSessionController(driver: driver, commandNow: { now.read() })
+        await session.connect(to: tv.connectionTarget)
+        let scope = try #require(session.writeScope)
+        #expect(session.submitInput(.up, scope: scope))
+        await waitUntil { await driver.socket.hasParkedWrite }
+        let request = Task {
+            try await session.convenience(.launch(app), expectedDeviceKey: tv.stableDeviceKey)
+        }
+        await waitUntil { session.waitingWriteCount == 1 }
+        now.advance(by: .milliseconds(3_100))
+        await driver.socket.finishWrite()
+        await #expect(throws: TVConvenienceError.requestExpired) { try await request.value }
+        #expect(session.submitInput(.select, scope: scope))
+        await waitUntil { await driver.socket.frames == ["KEY_UP", "KEY_ENTER"] }
+        #expect(await session.state == .connected(tv))
+        await session.disconnect()
+    }
+
     @Test(
         "Samsung catalog frames keep a bounded write after the reader is cancelled",
         arguments: CatalogWriteOutcome.allCases)
     func stalledSamsungCatalogFrame(outcome: CatalogWriteOutcome) async throws {
         let tv = try documentationTV(address: "192.0.2.89", reportedDeviceID: "synthetic-samsung-apps")
         let clock = ManualRemoteSessionClock()
-        let driver = SamsungCatalogSessionFixture(tv: tv)
+        let driver = SamsungSocketSessionFixture(tv: tv, parkedFrame: "ed.installedApp.get")
         let session = RemoteSessionController(
             driver: driver, clock: clock,
             configuration: testConfiguration(reconnectDelays: [.milliseconds(400)]))
         await session.connect(to: tv.connectionTarget)
         let originalScope = try #require(session.writeScope)
         let request = Task { try await session.convenience(.apps, expectedDeviceKey: tv.stableDeviceKey) }
-        await waitUntil { await driver.socket.hasParkedCatalog }
+        await waitUntil { await driver.socket.hasParkedWrite }
         await waitUntil { await clock.pendingSleeps.contains(.seconds(2)) }
         #expect(!(await clock.pendingSleeps.contains(.seconds(10))))
 
@@ -2804,12 +2897,12 @@ struct RemoteSessionControllerTests {
             request.cancel()
             await #expect(throws: CancellationError.self) { try await request.value }
             #expect(await session.state == .connected(tv))
-            #expect(await driver.socket.hasParkedCatalog)
+            #expect(await driver.socket.hasParkedWrite)
         }
         if outcome == .cancelThenFinish {
             let nextKey = Task { try await session.send(.select) }
             await waitUntil { session.waitingWriteCount == 1 }
-            await driver.socket.finishCatalog()
+            await driver.socket.finishWrite()
             try await nextKey.value
             #expect(session.writeScope == originalScope)
         } else {
@@ -2824,9 +2917,9 @@ struct RemoteSessionControllerTests {
             #expect(recovered.generation == originalScope.generation)
             #expect(recovered.connectionID != originalScope.connectionID)
             #expect(!session.submitInput(.left, scope: originalScope))
-            #expect(await driver.socket.hasParkedCatalog)
+            #expect(await driver.socket.hasParkedWrite)
             try await session.send(.select)
-            await driver.socket.finishCatalog()
+            await driver.socket.finishWrite()
         }
         #expect(await driver.socket.frames == ["ed.installedApp.get", "KEY_ENTER"])
         #expect(await session.state == .connected(tv))
@@ -3900,14 +3993,16 @@ private actor OrderedCommandFixture: RemoteSessionDriving {
     func disconnect() { disconnectCount += 1 }
 }
 
-private actor SamsungCatalogSessionFixture: RemoteSessionDriving {
-    let socket: SamsungCatalogSocketProbe
+private actor SamsungSocketSessionFixture: RemoteSessionDriving {
+    let socket: SamsungSocketProbe
     private let transport: SamsungCommandTransport
     private let tv: ConnectedTV
+    private let availableApp: TVAppShortcut?
 
-    init(tv: ConnectedTV) {
+    init(tv: ConnectedTV, parkedFrame: String, availableApp: TVAppShortcut? = nil) {
         self.tv = tv
-        let probe = SamsungCatalogSocketProbe()
+        self.availableApp = availableApp
+        let probe = SamsungSocketProbe(parkedFrame: parkedFrame)
         socket = probe
         transport = SamsungCommandTransport { _, frame in try await probe.send(frame) }
     }
@@ -3917,12 +4012,18 @@ private actor SamsungCatalogSessionFixture: RemoteSessionDriving {
     {
         let session = URLSession(configuration: .ephemeral)
         let url = URL(string: "wss://192.0.2.89:8002/synthetic")!
+        let query = SamsungAppListQuery()
+        if let availableApp {
+            _ = try await query.query { await query.receive(.success([availableApp])) }
+        }
         await transport.installSocket(
-            session.webSocketTask(with: url), in: session, liveness: TVPeerLiveness { _ in })
+            session.webSocketTask(with: url), in: session, liveness: TVPeerLiveness { _ in }, appQuery: query)
         return tv
     }
 
     func send(_ command: RemoteCommand) async throws { try await transport.send(command) }
+
+    func sendText(_ input: RemoteTextInput) async throws { try await transport.sendText(input) }
 
     func convenience(_ request: TVConvenienceRequest, scheduleWrite: @escaping TVConvenienceWriteScheduler)
         async throws -> TVConvenienceResponse
@@ -3937,27 +4038,31 @@ private actor SamsungCatalogSessionFixture: RemoteSessionDriving {
     }
 }
 
-private actor SamsungCatalogSocketProbe {
-    private var catalog: CheckedContinuation<Void, Never>?
+private actor SamsungSocketProbe {
+    private let parkedFrame: String
+    private var pending: CheckedContinuation<Void, Never>?
     private(set) var frames: [String] = []
-    var hasParkedCatalog: Bool { catalog != nil }
+    var hasParkedWrite: Bool { pending != nil }
+
+    init(parkedFrame: String) { self.parkedFrame = parkedFrame }
 
     func send(_ frame: URLSessionWebSocketTask.Message) async throws {
         guard case .string(let text) = frame,
             let json = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
             let params = json["params"] as? [String: Any],
-            let command = (params["event"] ?? params["DataOfCmd"]) as? String
+            let command = (params["event"] ?? params["TypeOfRemote"] ?? params["DataOfCmd"]) as? String
         else { throw SamsungConnectionError.invalidResponse }
-        frames.append(command)
-        if command == "ed.installedApp.get" {
+        let frameName = command == "SendRemoteKey" ? params["DataOfCmd"] as? String ?? command : command
+        frames.append(frameName)
+        if frameName == parkedFrame {
             // Simulates a socket operation whose callback can outlive explicit teardown.
-            await withCheckedContinuation { catalog = $0 }
+            await withCheckedContinuation { pending = $0 }
         }
     }
 
-    func finishCatalog() {
-        catalog?.resume()
-        catalog = nil
+    func finishWrite() {
+        pending?.resume()
+        pending = nil
     }
 }
 

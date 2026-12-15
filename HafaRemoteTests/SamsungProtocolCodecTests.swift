@@ -29,10 +29,10 @@ struct SamsungProtocolCodecTests {
     @Test("Samsung app socket write failures retain typed reconnect behavior")
     func appWriteFailureRecovers() async {
         await #expect(throws: SamsungConnectionError.unavailable) {
-            try await SamsungCommandTransport.performAppWrite { throw URLError(.networkConnectionLost) }
+            try await SamsungCommandTransport.performSocketWrite { throw URLError(.networkConnectionLost) }
         }
         await #expect(throws: CancellationError.self) {
-            try await SamsungCommandTransport.performAppWrite { throw CancellationError() }
+            try await SamsungCommandTransport.performSocketWrite { throw CancellationError() }
         }
     }
 

@@ -68,9 +68,9 @@ final class RemoteSessionWriteQueue: Sendable {
             if cancelled { task.cancel() }
         }
 
-        func cancel(unlessWriting: Bool = false) {
+        func cancel(includingStartedWrite: Bool) {
             let task = state.withLock { state -> Task<Void, Error>? in
-                guard !unlessWriting || !state.writing else { return nil }
+                guard includingStartedWrite || !state.writing else { return nil }
                 state.cancelled = true
                 return state.task
             }
@@ -89,8 +89,8 @@ final class RemoteSessionWriteQueue: Sendable {
             return remaining
         }
 
-        func beganWriting(now: ContinuousClock.Instant) throws {
-            try check(now: now)
+        func beganWriting(checkAgeAt now: ContinuousClock.Instant?) throws {
+            if let now { try check(now: now) }
             try state.withLock {
                 guard !$0.cancelled else { throw RemoteSessionPreWriteDrop() }
                 $0.writing = true
@@ -162,7 +162,8 @@ final class RemoteSessionWriteQueue: Sendable {
         }
     }
 
-    func cancel(_ entry: Entry, unlessWriting: Bool = false) {
+    /// Caller cancellation can remove pending work. A started write stays owned until its result.
+    func cancel(_ entry: Entry) {
         let wasWaiting = state.withLock { state in
             guard let index = state.waiting.firstIndex(where: { $0.sequence == entry.sequence }) else {
                 return false
@@ -174,14 +175,14 @@ final class RemoteSessionWriteQueue: Sendable {
         if wasWaiting {
             entry.finish(.failure(CancellationError()))
         } else {
-            entry.cancel(unlessWriting: unlessWriting)
+            entry.cancel(includingStartedWrite: false)
         }
     }
 
-    func beganWriting(_ entry: Entry, now: ContinuousClock.Instant) throws {
+    func beganWriting(_ entry: Entry, checkAgeAt now: ContinuousClock.Instant?) throws {
         try state.withLock {
             guard $0.scope == entry.scope else { throw RemoteSessionPreWriteDrop() }
-            try entry.beganWriting(now: now)
+            try entry.beganWriting(checkAgeAt: now)
             Self.clearRepeatSlot(for: entry, in: &$0)
         }
     }
@@ -213,6 +214,6 @@ final class RemoteSessionWriteQueue: Sendable {
             )
         }
         for entry in waiting { entry.finish(.failure(CancellationError())) }
-        active?.cancel()
+        active?.cancel(includingStartedWrite: true)
     }
 }

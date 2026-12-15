@@ -456,7 +456,6 @@ actor RemoteSessionController {
 
     private func queueWrite(
         scope: RemoteSessionWriteQueue.Scope, startedAt: ContinuousClock.Instant,
-        finishStartedWriteOnCancel: Bool = false,
         _ run: @escaping @Sendable (RemoteSessionWriteQueue.Entry) async throws -> Void
     ) async throws {
         try Task.checkCancellation()
@@ -465,8 +464,9 @@ actor RemoteSessionController {
         try await withTaskCancellationHandler {
             try await entry.wait()
         } onCancel: {
-            queue.cancel(entry, unlessWriting: finishStartedWriteOnCancel)
+            queue.cancel(entry)
         }
+        try Task.checkCancellation()
     }
 
     func send(
@@ -514,13 +514,13 @@ actor RemoteSessionController {
         // Input selection can require two fresh metadata reads before the write.
         let transactionTimeout: Duration? =
             if case .selectInput = request { .seconds(10) } else { nil }
-        let scheduleWrite: TVConvenienceWriteScheduler = { [weak self] kind, write in
+        let scheduleWrite: TVConvenienceWriteScheduler = { [weak self] _, write in
             guard let self else { throw CancellationError() }
             let box = TVConvenienceResultBox()
-            try await self.queueWrite(
-                scope: scope, startedAt: self.commandNow(), finishStartedWriteOnCancel: kind == .catalogFrame
-            ) { entry in
-                try await self.performSend(entry, isConvenienceRequest: true, timeout: transactionTimeout) {
+            try await self.queueWrite(scope: scope, startedAt: self.commandNow()) { entry in
+                try await self.performSend(
+                    entry, isConvenienceRequest: true, transactionTimeout: transactionTimeout
+                ) {
                     let response = try await write()
                     await box.store(response)
                 }
@@ -561,10 +561,16 @@ actor RemoteSessionController {
         }
         convenienceTasks[requestID] = task
         defer { convenienceTasks[requestID] = nil }
-        let response = try await withTaskCancellationHandler {
-            try await task.value
-        } onCancel: {
-            task.cancel()
+        let response: TVConvenienceResponse
+        do {
+            response = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+            }
+        } catch {
+            try Task.checkCancellation()
+            throw error
         }
         try Task.checkCancellation()
         guard writeScope == scope else { throw CancellationError() }
@@ -614,7 +620,7 @@ actor RemoteSessionController {
         _ entry: RemoteSessionWriteQueue.Entry,
         isConvenienceRequest: Bool = false,
         completesPowerOff: Bool = false,
-        timeout requestedTimeout: Duration? = nil,
+        transactionTimeout: Duration? = nil,
         _ operation: @escaping @Sendable () async throws -> Void
     ) async throws {
         let commandGeneration = entry.scope.generation
@@ -626,7 +632,7 @@ actor RemoteSessionController {
 
         let commandID = UUID()
         let clock = clock
-        let timeout = requestedTimeout ?? configuration.commandTimeout
+        let timeout = transactionTimeout ?? configuration.commandTimeout
         let execution = RemoteSessionCommandExecution()
         let task = Task {
             let remainingAge = try entry.check(now: commandNow())
@@ -639,7 +645,7 @@ actor RemoteSessionController {
                 try await commandSerializer.perform {
                     try await executeWrite(
                         entry, execution: execution, invalidatesConnection: invalidatesConnection,
-                        completesPowerOff: completesPowerOff
+                        completesPowerOff: completesPowerOff, checkAgeAtWrite: transactionTimeout == nil
                     ) {
                         armWriteDeadline(timeout)
                         try await operation()
@@ -670,7 +676,11 @@ actor RemoteSessionController {
                 if isConvenienceRequest, error is VizioProtocolError { throw TVConvenienceError.unavailable }
             #endif
             // The deadline before the write slot and a released/expired input say nothing about the socket.
-            if error is RemoteSessionPreWriteDrop || !execution.hasBegun {
+            if error is RemoteSessionPreWriteDrop {
+                if isConvenienceRequest { throw TVConvenienceError.requestExpired }
+                throw CancellationError()
+            }
+            if !execution.hasBegun {
                 throw CancellationError()
             }
             let wasCancelled = Task.isCancelled || error is CancellationError
@@ -731,7 +741,8 @@ actor RemoteSessionController {
 
     private func executeWrite(
         _ entry: RemoteSessionWriteQueue.Entry, execution: RemoteSessionCommandExecution,
-        invalidatesConnection: Bool, completesPowerOff: Bool, _ operation: () async throws -> Void
+        invalidatesConnection: Bool, completesPowerOff: Bool, checkAgeAtWrite: Bool,
+        _ operation: () async throws -> Void
     ) async throws {
         try entry.check(now: commandNow())
         guard generation == entry.scope.generation, writeScope == entry.scope, isForeground,
@@ -745,7 +756,8 @@ actor RemoteSessionController {
         let commandNow = commandNow
         let queue = writeQueue
         let authorize: @Sendable () throws -> Void = {
-            try queue.beganWriting(entry, now: commandNow())
+            // A multi-request transaction already passed the age check before its first GET.
+            try queue.beganWriting(entry, checkAgeAt: checkAgeAtWrite ? commandNow() : nil)
         }
         try await RemoteCommandWriteContext.$authorize.withValue(authorize, operation: operation)
     }
