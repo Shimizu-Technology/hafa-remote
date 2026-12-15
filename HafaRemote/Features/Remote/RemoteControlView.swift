@@ -33,7 +33,9 @@ struct RemoteControlView: View {
     let retry: @MainActor @Sendable () async -> Void
     let showTVSetup: @MainActor @Sendable () -> Void
 
-    @AppStorage("remoteUsesSwipeNavigation") private var usesSwipeNavigation = false
+    @AppStorage("remoteUsesSwipeNavigation") private var savedUsesSwipeNavigation = false
+    /// The demo starts from the saved choice but never changes it for the real remote.
+    @State private var demoUsesSwipeNavigation: Bool?
     @State private var isConfirmingPowerOff = false
     @State private var isShowingKeyboard = false
     @State private var isPoweringOnTV = false
@@ -635,20 +637,30 @@ struct RemoteControlView: View {
         )
     }
 
-    private var recoveryMessage: String {
-        if isPoweringOnTV {
-            "Connecting to the TV and completing power on."
-        } else if isReconnecting {
-            "You can retry now or find your TV."
-        } else if canPowerOnTV {
-            "The TV is offline. Turn it on, or retry the connection."
-        } else {
-            "Controls are paused. Reconnect once while the TV is on to enable power on."
+    private var isDemo: Bool { demoScreen != nil }
+
+    private var usesSwipeNavigation: Bool {
+        get { isDemo ? demoUsesSwipeNavigation ?? savedUsesSwipeNavigation : savedUsesSwipeNavigation }
+        nonmutating set {
+            if isDemo { demoUsesSwipeNavigation = newValue } else { savedUsesSwipeNavigation = newValue }
         }
     }
 
+    private var recoveryMessage: String {
+        if isDemo {
+            return isPoweringOnTV ? "Turning the demo screen on." : "The demo screen is off."
+        }
+        if isPoweringOnTV { return "Connecting to the TV and completing power on." }
+        if isReconnecting { return "You can retry now or find your TV." }
+        if canPowerOnTV { return "The TV is offline. Turn it on, or retry the connection." }
+        return "Controls are paused. Reconnect once while the TV is on to enable power on."
+    }
+
     private var powerAccessibilityHint: String {
-        if offersPowerOff {
+        if isDemo {
+            return "Turns the demo screen on or off. This changes only the preview on this phone."
+        }
+        return if offersPowerOff {
             "Asks for confirmation before sending power off. The connection does not prove the screen is awake."
         } else if canPowerOnTV {
             "Sends the saved TV's local power-on action and reconnects when it responds."
@@ -764,10 +776,10 @@ struct RemoteControlView: View {
     /// Explains why connected controls are paused while the TV reports standby.
     private var standbyStatus: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label("Your TV is in standby", systemImage: "moon.zzz.fill")
+            Label(isDemo ? "The demo screen is off" : "Your TV is in standby", systemImage: "moon.zzz.fill")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(HafaTheme.primaryText)
-            Text("Turn it on to use the remote.")
+            Text(isDemo ? "Turn it on to try the remote." : "Turn it on to use the remote.")
                 .font(.subheadline)
                 .foregroundStyle(HafaTheme.secondaryText)
             if offersPrimaryPowerOn {
@@ -956,6 +968,8 @@ private struct SamsungTextInputSheet: View {
 
     @State private var text = ""
     @State private var delivery = SamsungTextDeliveryController()
+    /// Set while the demo clears its field after a send, so the receipt stays on screen.
+    @State private var isClearingSentDemoText = false
     @FocusState private var isTextFieldFocused: Bool
 
     private var validatedInput: RemoteTextInput? {
@@ -978,7 +992,11 @@ private struct SamsungTextInputSheet: View {
                             if newValue.count > RemoteTextInput.maximumCharacterCount {
                                 text = String(newValue.prefix(RemoteTextInput.maximumCharacterCount))
                             }
-                            delivery.clearResult()
+                            if isClearingSentDemoText {
+                                isClearingSentDemoText = false
+                            } else {
+                                delivery.clearResult()
+                            }
                         }
                         .accessibilityIdentifier("remoteTextField")
 
@@ -992,7 +1010,9 @@ private struct SamsungTextInputSheet: View {
                     Text("Send to \(tvName)")
                 } footer: {
                     Text(
-                        "Open a text field on the TV first. Some apps and secure screens do not accept remote text."
+                        isDemo
+                            ? "Demo text stays on this phone. The preview shows how many characters it received."
+                            : "Open a text field on the TV first. Some apps and secure screens do not accept remote text."
                     )
                 }
 
@@ -1043,6 +1063,11 @@ private struct SamsungTextInputSheet: View {
         .presentationDetents([.medium, .large])
         .onChange(of: delivery.result) { _, result in
             guard let result else { return }
+            // Demo text is not kept once the demo has received it.
+            if isDemo, result == .sent, !text.isEmpty {
+                isClearingSentDemoText = true
+                text = ""
+            }
             UINotificationFeedbackGenerator().notificationOccurred(result.feedbackType)
             UIAccessibility.post(
                 notification: .announcement, argument: isDemo ? result.demoMessage : result.message)

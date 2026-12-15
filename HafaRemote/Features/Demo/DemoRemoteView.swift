@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Release-compatible exploration on the real remote, always visibly separated from TV control.
 /// Every control drives `DemoRemoteModel` only; no driver, discovery, or credential is involved.
@@ -68,8 +69,11 @@ private struct DemoScreenPreview: View {
                         let isFocused = model.focusedTile == index
                         Text(title)
                             .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
+                            .lineLimit(2)
+                            .minimumScaleFactor(0.7)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 4)
                             .frame(maxWidth: .infinity, minHeight: 30)
                             .background(
                                 isFocused ? HafaTheme.accent.opacity(0.18) : HafaTheme.canvas,
@@ -100,5 +104,9 @@ private struct DemoScreenPreview: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
         .background(HafaTheme.surface, in: RoundedRectangle(cornerRadius: 20))
+        .onChange(of: model.focusedTile) { _, tile in
+            // VoiceOver focus stays on the pad, so speak the newly focused tile.
+            UIAccessibility.post(notification: .announcement, argument: "\(model.tiles[tile]) focused")
+        }
     }
 }

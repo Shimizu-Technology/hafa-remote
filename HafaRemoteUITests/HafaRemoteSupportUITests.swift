@@ -92,6 +92,9 @@ final class HafaRemoteSupportUITests: XCTestCase {
         let result = app.staticTexts["remoteTextResult"]
         XCTAssertTrue(result.waitForExistence(timeout: 3))
         XCTAssertTrue(result.label.contains("Nothing was sent to a TV"))
+        // The demo clears its field once the text is received, keeping the receipt.
+        XCTAssertFalse((field.value as? String ?? "").contains("Synthetic demo"))
+        XCTAssertFalse(app.buttons["sendRemoteTextButton"].isEnabled)
         app.navigationBars["TV Keyboard"].buttons["Done"].tap()
         assertLabel(app.staticTexts["demoActivity"], contains: "No text was sent to a TV")
         // Entered demo text is not kept once the keyboard closes.

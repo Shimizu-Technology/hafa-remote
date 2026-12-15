@@ -33,8 +33,9 @@ final class DemoRemoteModel {
             isPoweredOn = false
             isPlaying = false
             activity = "Demo screen turned off."
-        case .up: focusedTile = max(0, focusedTile - Self.columns)
-        case .down: focusedTile = min(tiles.count - 1, focusedTile + Self.columns)
+        // Up and Down stay in the column and stop at the grid's edge.
+        case .up: if focusedTile - Self.columns >= 0 { focusedTile -= Self.columns }
+        case .down: if focusedTile + Self.columns < tiles.count { focusedTile += Self.columns }
         case .left: focusedTile = max(0, focusedTile - 1)
         case .right: focusedTile = min(tiles.count - 1, focusedTile + 1)
         case .select: activity = "Opened \(tiles[focusedTile]) in the demo."

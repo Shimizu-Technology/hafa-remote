@@ -32,6 +32,24 @@ struct DemoRemoteTests {
         #expect(!model.activity.isEmpty)
     }
 
+    @Test("Up and Down stay in their column and stop at the grid's edges")
+    func gridNavigationKeepsColumns() {
+        let columns = DemoRemoteModel.columns
+        for column in 0..<columns {
+            let model = DemoRemoteModel()
+            for _ in 0..<column { model.send(.right) }
+            #expect(model.focusedTile == column)
+            model.send(.up)
+            #expect(model.focusedTile == column, "Up from the top row stays put")
+            model.send(.down)
+            #expect(model.focusedTile == column + columns)
+            model.send(.down)
+            #expect(model.focusedTile == column + columns, "Down from the bottom row stays put")
+            model.send(.up)
+            #expect(model.focusedTile == column)
+        }
+    }
+
     @Test("Sleeping demo ignores control and text until explicitly powered on")
     func simulatedPower() throws {
         let model = DemoRemoteModel()
