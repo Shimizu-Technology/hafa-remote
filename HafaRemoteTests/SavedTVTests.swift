@@ -22,6 +22,34 @@ struct SavedTVTests {
     }
 
     @MainActor
+    @Test("A manual attempt that reached a saved TV sends its repair to My TVs")
+    func manualRepairOfSavedTVRequiresManagement() throws {
+        let address = try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.46")
+        let manual = TVConnectionTarget(
+            brand: .samsung, reportedDeviceID: "manual-pairing-candidate", address: address, controlPort: nil)
+        let failed = TVConnectionTarget(
+            brand: .samsung, reportedDeviceID: "synthetic-tv-b", address: address, controlPort: nil,
+            expectedDiscoveredDeviceID: "synthetic-tv-b")
+        let savedB = SavedTV(
+            brand: .samsung, reportedDeviceID: "synthetic-tv-b", displayName: "Synthetic TV B",
+            modelName: "Synthetic Model", firmwareVersion: nil, lastKnownAddress: "192.0.2.47")
+        #expect(
+            SavedTVPairingRecovery.requiresManagement(
+                state: .certificateChanged, target: manual, failedSamsungTarget: failed, savedTVs: [savedB]))
+        #expect(
+            !SavedTVPairingRecovery.requiresManagement(
+                state: .certificateChanged, target: manual, failedSamsungTarget: failed, savedTVs: []))
+        savedB.pendingCredentialRemoval = true
+        #expect(
+            !SavedTVPairingRecovery.requiresManagement(
+                state: .savedPairingRejected, target: manual, failedSamsungTarget: failed, savedTVs: [savedB])
+        )
+        #expect(
+            !SavedTVPairingRecovery.requiresManagement(
+                state: .offline, target: manual, failedSamsungTarget: failed, savedTVs: [savedB]))
+    }
+
+    @MainActor
     @Test("Colliding saved discovery aliases require a deliberate choice in either order")
     func collidingAliasesNeverPickAnArbitraryPin() throws {
         let alias = "synthetic-colliding-service-alias"

@@ -601,7 +601,8 @@ struct TVSetupView: View {
 
     private var requiresSavedTVManagement: Bool {
         SavedTVPairingRecovery.requiresManagement(
-            state: session.state, target: selectedTarget ?? initialTarget
+            state: session.state, target: selectedTarget ?? initialTarget,
+            failedSamsungTarget: session.failedSamsungPairingTarget, savedTVs: savedTVs
         )
     }
 
@@ -967,11 +968,21 @@ struct TVSetupView: View {
 }
 
 enum SavedTVPairingRecovery {
-    static func requiresManagement(state: RemoteSessionState, target: TVConnectionTarget?) -> Bool {
-        guard target?.expectedSavedDeviceID != nil else { return false }
+    /// A saved TV's pairing is removed only from My TVs, where the user sees which TV it is.
+    /// That covers a remembered target, and also a manual attempt whose endpoint reported the ID
+    /// of a TV already in the library: setup never offers an inline forget for it.
+    static func requiresManagement(
+        state: RemoteSessionState, target: TVConnectionTarget?,
+        failedSamsungTarget: TVConnectionTarget? = nil, savedTVs: [SavedTV] = []
+    ) -> Bool {
         switch state {
-        case .savedPairingRejected, .certificateChanged: return true
+        case .savedPairingRejected, .certificateChanged: break
         default: return false
+        }
+        if target?.expectedSavedDeviceID != nil { return true }
+        guard let failedID = failedSamsungTarget?.expectedDiscoveredDeviceID else { return false }
+        return savedTVs.contains {
+            $0.brand == .samsung && $0.reportedDeviceID == failedID && !$0.pendingCredentialRemoval
         }
     }
 }

@@ -74,6 +74,24 @@ struct SamsungDiscoveryTests {
     }
 
     @MainActor
+    @Test("A stale record at a TV's own endpoint keeps that TV's corroborated alias and name")
+    func staleRecordKeepsCorroboratedAlias() async throws {
+        let address = try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.39")
+        let live = DiscoveredTV(
+            reportedIdentifier: "synthetic-tv-b-alias", displayName: "Synthetic Bedroom TV",
+            modelName: "Synthetic Model", address: address, verifiedDeviceID: "synthetic-tv-b")
+        let stale = DiscoveredTV(
+            reportedIdentifier: "synthetic-tv-a-alias", displayName: "My TV",
+            modelName: "Synthetic Model", address: address, verifiedDeviceID: "synthetic-tv-b",
+            includesDiscoveryAlias: false)
+        let backend = ControllableDiscoveryBackend(initialEvents: [.found(live), .found(stale)])
+        let store = TVDiscoveryStore(backend: backend)
+        store.start()
+        await backend.waitUntilStarted()
+        #expect(store.televisions == [live])
+    }
+
+    @MainActor
     @Test("Fresh Samsung endpoint evidence supersedes an occupied address without losing either identity")
     func movesVerifiedTVToAnOccupiedEndpoint() async throws {
         let first = try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.41")

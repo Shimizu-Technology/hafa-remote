@@ -254,7 +254,11 @@ final class TVDiscoveryStore {
                 if nameOrder != .orderedSame {
                     return nameOrder == .orderedAscending
                 }
-                return $0.brand.rawValue < $1.brand.rawValue
+                if $0.brand != $1.brand { return $0.brand.rawValue < $1.brand.rawValue }
+                // Same-named TVs keep a stable order between discovery events.
+                if $0.address != $1.address { return $0.address.rawValue < $1.address.rawValue }
+                if $0.controlPort != $1.controlPort { return ($0.controlPort ?? 0) < ($1.controlPort ?? 0) }
+                return $0.id < $1.id
             }
             state = .results
             if let canonical {
@@ -276,6 +280,14 @@ final class TVDiscoveryStore {
     private func mergeVerifiedSamsungCandidate(_ television: DiscoveredTV, identity: String) -> DiscoveredTV {
         // Keep identity and endpoint evidence separately. A superseded endpoint
         // stays hidden until a new REST response confirms who is there.
+        // A later record at the same endpoint without a corroborated alias (a stale cached
+        // advertisement) must not erase the alias and name this TV's own record proved.
+        var television = television
+        if let existing = verifiedSamsungCandidates[identity], existing.address == television.address,
+            existing.discoveryIdentifier != nil, television.discoveryIdentifier == nil
+        {
+            television = existing
+        }
         verifiedSamsungCandidates[identity] = television
         samsungEndpointOwners[television.address] = identity
         televisions.removeAll {
