@@ -21,7 +21,11 @@ struct RemoteControlButton: View {
     var title: String?
     var isPrimary = false
     var shape: RemoteControlShape = .roundedRectangle
+    /// Stretches the target to the full width it is offered, as each half of the volume rocker does.
+    var fillsWidth = false
     let action: @MainActor @Sendable (RemoteCommand) async -> Void
+
+    @State private var repeatFeedback = RemoteRepeatFeedback()
 
     var body: some View {
         Button(role: role) {
@@ -37,7 +41,7 @@ struct RemoteControlButton: View {
                 }
             }
             .remoteSymbolSizeLimit()
-            .frame(minWidth: max(size, 44), minHeight: max(size, 44))
+            .frame(minWidth: max(size, 44), maxWidth: fillsWidth ? .infinity : nil, minHeight: max(size, 44))
         }
         .buttonStyle(RemoteControlButtonStyle(role: role, isPrimary: isPrimary, shape: shape))
         .buttonRepeatBehavior(repeatsWhileHeld && command.supportsRepeat ? .enabled : .disabled)
@@ -45,10 +49,12 @@ struct RemoteControlButton: View {
         .accessibilityLabel(accessibilityLabel)
         .accessibilityHint(accessibilityHint)
         .accessibilityIdentifier("remote-\(command.rawValue)")
+        .sensoryFeedback(.selection, trigger: repeatFeedback.ticks)
     }
 
     private func sendOnce() {
         guard isEnabled else { return }
+        if repeatsWhileHeld { repeatFeedback.recordSend() }
         Task { @MainActor in
             await action(command)
         }
@@ -110,6 +116,20 @@ struct RemoteControlButtonStyle: ButtonStyle {
     }
 }
 
+/// Counts the repeats of a held control, so each step after the first gets a light tick; the
+/// first step already played the touch-down tap.
+struct RemoteRepeatFeedback {
+    static let repeatWindow: Duration = .milliseconds(700)
+
+    private(set) var ticks = 0
+    private var lastSend: ContinuousClock.Instant?
+
+    mutating func recordSend(at now: ContinuousClock.Instant = .now) {
+        if let lastSend, now - lastSend < Self.repeatWindow { ticks += 1 }
+        lastSend = now
+    }
+}
+
 extension View {
     /// Keeps a symbol inside its fixed-size control at the largest text sizes; the control itself
     /// grows instead, and every control keeps a spoken label.
@@ -131,6 +151,8 @@ extension View {
 struct DirectionPad: View {
     let isEnabled: Bool
     let action: @MainActor @Sendable (RemoteCommand) async -> Void
+
+    @State private var repeatFeedback = RemoteRepeatFeedback()
 
     /// The center target's share of the pad's diameter.
     static let centerRatio: CGFloat = 0.38
@@ -172,7 +194,7 @@ struct DirectionPad: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .aspectRatio(1, contentMode: .fit)
-        .opacity(isEnabled ? 1 : 0.6)
+        .sensoryFeedback(.selection, trigger: repeatFeedback.ticks)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Navigation controls")
         .accessibilityIdentifier("remoteNavigationGroup")
@@ -184,6 +206,7 @@ struct DirectionPad: View {
         let symbolCenter = sector.symbolCenter(in: padSize, innerRatio: Self.centerRatio)
         return Button {
             guard isEnabled else { return }
+            repeatFeedback.recordSend()
             Task { @MainActor in
                 await action(sector.command)
             }
@@ -342,6 +365,7 @@ struct DirectionPadDividers: Shape {
 
 private struct DirectionPadSectorStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
 
     let wedge: DirectionPadSectorShape
 
@@ -352,6 +376,7 @@ private struct DirectionPadSectorStyle: ButtonStyle {
                 wedge.fill(configuration.isPressed ? HafaTheme.accent.opacity(0.2) : .clear)
             }
             .contentShape(wedge)
+            .opacity(isEnabled ? 1 : 0.42)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.1), value: configuration.isPressed)
             .remotePressFeedback(isPressed: configuration.isPressed)
     }

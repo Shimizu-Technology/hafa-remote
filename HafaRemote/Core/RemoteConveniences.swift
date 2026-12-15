@@ -262,11 +262,21 @@ struct RemoteSwipeProgress: Equatable {
             guard max(abs(dx), abs(dy)) >= Self.step,
                 let command = RemoteSwipeMapping.command(horizontal: dx, vertical: dy)
             else { break }
+            // A step re-anchors the other axis too, so a thumb's natural arc never builds up
+            // into an unintended sideways move.
             switch command {
-            case .left: originX -= Self.step
-            case .right: originX += Self.step
-            case .up: originY -= Self.step
-            case .down: originY += Self.step
+            case .left:
+                originX -= Self.step
+                originY = vertical
+            case .right:
+                originX += Self.step
+                originY = vertical
+            case .up:
+                originY -= Self.step
+                originX = horizontal
+            case .down:
+                originY += Self.step
+                originX = horizontal
             default: return commands
             }
             commands.append(command)

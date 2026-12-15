@@ -362,6 +362,29 @@ struct RemoteConvenienceTests {
         #expect(progress == RemoteSwipeProgress())
     }
 
+    @Test("A curved horizontal drag never turns its drift into a vertical move")
+    func curvedSwipeDoesNotDrift() {
+        var progress = RemoteSwipeProgress()
+        var commands: [RemoteCommand] = []
+        for point in [(60.0, 20.0), (120, 40), (180, 60), (200, 66), (210, 70), (240, 80)] {
+            commands += progress.advance(horizontal: point.0, vertical: point.1)
+        }
+        #expect(commands == [.right, .right, .right, .right])
+    }
+
+    @Test("A held control ticks only for repeats close together")
+    func repeatFeedbackTicks() {
+        var feedback = RemoteRepeatFeedback()
+        let start = ContinuousClock.now
+        feedback.recordSend(at: start)
+        #expect(feedback.ticks == 0)
+        feedback.recordSend(at: start + .milliseconds(100))
+        feedback.recordSend(at: start + .milliseconds(200))
+        #expect(feedback.ticks == 2)
+        feedback.recordSend(at: start + .seconds(2))
+        #expect(feedback.ticks == 2)
+    }
+
     @Test("A short flick still moves once, and runaway input is bounded")
     func swipeFlickAndBound() {
         var flick = RemoteSwipeProgress()

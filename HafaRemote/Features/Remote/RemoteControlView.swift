@@ -38,7 +38,10 @@ struct RemoteControlView: View {
     @State private var powerOnTask: Task<Void, Never>?
     @State private var powerOffTask: Task<Void, Never>?
     @State private var powerFailure: PowerFailure?
-    @State private var reconnectIsSlow = false
+    /// True once recovery actions are on screen; stays true through user-started retries and
+    /// wake attempts so the card does not vanish and reappear, and clears on connection.
+    @State private var showsRecovery = false
+    @State private var isShowingMoreControls = false
 
     /// How long a routine reconnect stays a quiet header status before recovery actions appear.
     static let quietReconnectWindow: Duration = .seconds(3)
@@ -70,13 +73,29 @@ struct RemoteControlView: View {
             ToolbarItem(placement: .topBarTrailing) { powerButton }
         }
         .task(id: isReconnecting && !isConnected && !isAwaitingApproval) {
-            reconnectIsSlow = false
-            guard isReconnecting, !isConnected, !isAwaitingApproval else { return }
+            guard isReconnecting, !isConnected, !isAwaitingApproval, !showsRecovery else { return }
             try? await Task.sleep(for: Self.quietReconnectWindow)
             guard !Task.isCancelled else { return }
-            reconnectIsSlow = true
+            showsRecovery = true
+            UIAccessibility.post(
+                notification: .announcement,
+                argument: "Still reconnecting. Recovery controls are now available."
+            )
+        }
+        .onChange(of: isOfflineWithoutRetry, initial: true) { _, isOffline in
+            if isOffline { showsRecovery = true }
+        }
+        .navigationDestination(isPresented: $isShowingMoreControls) {
+            if let convenienceContext {
+                RemoteConveniencesView(
+                    context: convenienceContext, capabilities: capabilities,
+                    isConnected: canControlTV, send: action
+                )
+                .id(convenienceContext.stableDeviceKey)
+            }
         }
         .onChange(of: isConnected) { wasConnected, isConnected in
+            if isConnected { showsRecovery = false }
             if isConnected, !isPoweringOnTV {
                 if powerFailure?.operation == .powerOn {
                     powerFailure = nil
@@ -179,12 +198,13 @@ struct RemoteControlView: View {
             recoveryStatus
         } else if isConnected, powerState == .standby {
             standbyStatus
-        } else if !isConnected, !isReconnecting || reconnectIsSlow {
+        } else if !isConnected, !isReconnecting || showsRecovery {
             VStack(spacing: 12) {
                 if isReconnecting { recoveryStatus }
                 recoveryControls
             }
-        } else if isConnected, powerState == .unknown, canPowerOnTV {
+        } else if isConnected || isReconnecting, powerState == .unknown, canPowerOnTV {
+            // Stays through a quiet reconnect so the pad does not move.
             Button("Screen dark? Turn On TV", systemImage: "power") { powerOnTV() }
                 .font(.subheadline)
                 .frame(minHeight: 44)
@@ -195,46 +215,51 @@ struct RemoteControlView: View {
         }
     }
 
-    /// The TV name doubles as the switcher, with its live connection state underneath.
+    /// The TV name doubles as the switcher, with its live connection state underneath. The whole
+    /// two-line header is the switcher's target; the status stays its own readable element.
     private var tvSwitcher: some View {
         VStack(spacing: 1) {
+            HStack(spacing: 4) {
+                Text(tvName)
+                    .lineLimit(1)
+                if showTVs != nil {
+                    Image(systemName: "chevron.down")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(HafaTheme.secondaryText)
+                }
+            }
+            .font(.headline)
+            .foregroundStyle(HafaTheme.primaryText)
+            .accessibilityHidden(showTVs != nil)
+            .accessibilityIdentifier("remoteTVName")
+
+            Label {
+                Text(powerStatusLabel)
+            } icon: {
+                Image(systemName: statusSymbol).accessibilityHidden(true)
+            }
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(isConnected && powerState != .standby ? HafaTheme.accent : HafaTheme.warning)
+            .lineLimit(1)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("remoteConnectionStatus")
+        }
+        .padding(.horizontal, 10)
+        .frame(minWidth: 44, minHeight: 44)
+        .background {
             if let showTVs {
                 Button {
                     showTVs()
                 } label: {
-                    HStack(spacing: 4) {
-                        Text(tvName)
-                            .lineLimit(1)
-                            .accessibilityIdentifier("remoteTVName")
-                        Image(systemName: "chevron.down")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(HafaTheme.secondaryText)
-                    }
-                    .font(.headline)
-                    .foregroundStyle(HafaTheme.primaryText)
-                    .frame(minHeight: 28)
-                    .contentShape(Rectangle())
+                    Color.clear.contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(HeaderSwitcherButtonStyle())
                 .accessibilityLabel(tvName)
                 .accessibilityHint("Shows saved TVs, rooms, editing, and Add TV")
                 .accessibilityIdentifier("myTVsButton")
-            } else {
-                Text(tvName)
-                    .font(.headline)
-                    .foregroundStyle(HafaTheme.primaryText)
-                    .lineLimit(1)
-                    .accessibilityIdentifier("remoteTVName")
             }
-
-            Label(powerStatusLabel, systemImage: statusSymbol)
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(isConnected && powerState != .standby ? HafaTheme.accent : HafaTheme.warning)
-                .labelStyle(.titleAndIcon)
-                .lineLimit(1)
-                .accessibilityIdentifier("remoteConnectionStatus")
         }
-        .frame(maxWidth: 240)
+        .frame(maxWidth: 260)
     }
 
     private var powerButton: some View {
@@ -398,39 +423,66 @@ struct RemoteControlView: View {
     }
 
     /// Back and Home sit directly under navigation, with typing and extra controls beside them.
+    /// The largest text sizes use two rows so captions keep their width.
+    @ViewBuilder
     private var utilityControls: some View {
-        HStack(alignment: .top, spacing: 12) {
-            captionedControl("Back") {
-                circleControl(
-                    .back, image: "arrow.uturn.backward", label: "Back",
-                    hint: "Returns to the previous TV screen.")
-            }
-            captionedControl("Home") {
-                circleControl(.home, image: "house.fill", label: "Home", hint: "Opens the TV home screen.")
-            }
-            if capabilities.contains(.textInput) {
-                captionedControl("Keyboard") { keyboardControl }
-            }
-            if let convenienceContext {
-                captionedControl("More") {
-                    NavigationLink {
-                        RemoteConveniencesView(
-                            context: convenienceContext, capabilities: capabilities,
-                            isConnected: canControlTV, send: action
-                        )
-                        .id(convenienceContext.stableDeviceKey)
-                    } label: {
-                        Image(systemName: "square.grid.2x2")
-                            .font(.title3.weight(.semibold))
-                            .remoteSymbolSizeLimit()
-                            .frame(width: controlSize, height: controlSize)
+        if dynamicTypeSize.isAccessibilitySize {
+            Grid(horizontalSpacing: 12, verticalSpacing: 16) {
+                GridRow {
+                    backControl
+                    homeControl
+                }
+                if capabilities.contains(.textInput) || convenienceContext != nil {
+                    GridRow {
+                        if capabilities.contains(.textInput) {
+                            captionedControl("Keyboard") { keyboardControl }
+                        }
+                        if convenienceContext != nil { moreControl }
                     }
-                    .buttonStyle(RemoteControlButtonStyle(shape: .circle))
-                    .accessibilityLabel("More Controls & Favorites")
-                    .accessibilityHint("Inputs, channels, and favorite apps for this TV.")
-                    .accessibilityIdentifier("remoteMoreControls")
                 }
             }
+        } else {
+            HStack(alignment: .top, spacing: 12) {
+                backControl
+                homeControl
+                if capabilities.contains(.textInput) {
+                    captionedControl("Keyboard") { keyboardControl }
+                }
+                if convenienceContext != nil { moreControl }
+            }
+        }
+    }
+
+    private var backControl: some View {
+        captionedControl("Back") {
+            circleControl(
+                .back, image: "arrow.uturn.backward", label: "Back",
+                hint: "Returns to the previous TV screen.")
+        }
+    }
+
+    private var homeControl: some View {
+        captionedControl("Home") {
+            circleControl(.home, image: "house.fill", label: "Home", hint: "Opens the TV home screen.")
+        }
+    }
+
+    private var moreControl: some View {
+        captionedControl("More") {
+            // The destination is attached outside ViewThatFits, so changing the pad size
+            // while More Controls is open cannot pop it.
+            Button {
+                isShowingMoreControls = true
+            } label: {
+                Image(systemName: "square.grid.2x2")
+                    .font(.title3.weight(.semibold))
+                    .remoteSymbolSizeLimit()
+                    .frame(width: controlSize, height: controlSize)
+            }
+            .buttonStyle(RemoteControlButtonStyle(shape: .circle))
+            .accessibilityLabel("More Controls & Favorites")
+            .accessibilityHint("Inputs, channels, and favorite apps for this TV.")
+            .accessibilityIdentifier("remoteMoreControls")
         }
     }
 
@@ -546,9 +598,9 @@ struct RemoteControlView: View {
             size: controlSize,
             repeatsWhileHeld: true,
             shape: .bare,
+            fillsWidth: true,
             action: action
         )
-        .frame(maxWidth: .infinity)
     }
 
     private var recoveryMessage: String {
@@ -597,6 +649,8 @@ struct RemoteControlView: View {
     }
 
     private var canControlTV: Bool { isConnected && powerState != .standby }
+
+    private var isOfflineWithoutRetry: Bool { !isConnected && !isReconnecting && !isAwaitingApproval }
 
     /// Power on is the action most likely to help when the TV is asleep or offline.
     /// `canPowerOnTV` already reflects each brand's wake path, including a saved
@@ -743,6 +797,18 @@ struct RemoteControlView: View {
         activePowerOffID = nil
         powerOffTask = nil
         isPoweringOffTV = false
+    }
+}
+
+/// A quiet pressed highlight for the navigation-bar TV switcher.
+private struct HeaderSwitcherButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(configuration.isPressed ? HafaTheme.accent.opacity(0.14) : .clear)
+            )
+            .remotePressFeedback(isPressed: configuration.isPressed)
     }
 }
 

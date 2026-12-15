@@ -567,6 +567,8 @@ final class HafaRemoteUITests: XCTestCase {
         let tvName = app.buttons["myTVsButton"]
         XCTAssertTrue(tvName.waitForExistence(timeout: 5))
         XCTAssertEqual(tvName.label, "Living Room TV")
+        XCTAssertGreaterThanOrEqual(tvName.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(tvName.frame.height, 44)
         let status = app.staticTexts["remoteConnectionStatus"]
         expectation(
             for: NSPredicate(format: "label == 'Connected'"), evaluatedWith: status)
@@ -918,6 +920,30 @@ final class HafaRemoteUITests: XCTestCase {
         let commandOutput = app.staticTexts["lastRemoteCommand"]
         XCTAssertTrue(commandOutput.waitForExistence(timeout: 5))
         XCTAssertEqual(commandOutput.label, "select")
+    }
+
+    /// At standard text sizes every everyday control is on screen at once, with no scrolling.
+    @MainActor
+    func testEverydayRemoteFitsWithoutScrolling() throws {
+        let app = launchRemoteHarness()
+        XCTAssertTrue(app.buttons["remote-select"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.scrollViews.count, 0, "The remote should only scroll as a fallback")
+        let barBottom = app.navigationBars.firstMatch.frame.maxY
+        for identifier in [
+            "remote-up", "remote-left", "remote-select", "remote-right", "remote-down", "remote-back",
+            "remote-home", "remote-keyboard", "remote-rewind", "remote-play", "remote-pause",
+            "remote-fastForward", "remote-volumeDown", "remote-volumeUp", "remote-mute",
+        ] {
+            let control = app.buttons[identifier]
+            XCTAssertTrue(control.exists, identifier)
+            XCTAssertTrue(control.isHittable, identifier)
+            XCTAssertGreaterThanOrEqual(control.frame.minY, barBottom, identifier)
+            XCTAssertLessThanOrEqual(control.frame.maxY, app.frame.maxY, identifier)
+            XCTAssertGreaterThanOrEqual(control.frame.width, 44, identifier)
+            XCTAssertGreaterThanOrEqual(control.frame.height, 44, identifier)
+        }
+        // Each half of the volume rocker takes the whole half, not a square in its middle.
+        XCTAssertGreaterThan(app.buttons["remote-volumeUp"].frame.width, 100)
     }
 
     /// Each quarter of the circular pad, including its diagonal edges, sends its own direction.

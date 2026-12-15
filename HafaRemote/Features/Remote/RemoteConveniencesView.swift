@@ -339,15 +339,18 @@ struct RemoteSwipeControl: View {
     let isEnabled: Bool
     let action: @MainActor @Sendable (RemoteCommand) async -> Void
     @State private var commandTask: Task<Void, Never>?
+    /// Bumped by `stop()`; every queued move checks it, so stopping cancels the whole queue.
+    @State private var generation = 0
     @State private var dragProgress = RemoteSwipeProgress()
+    @State private var dragStart: CGPoint?
     @State private var stepCount = 0
 
     var body: some View {
-        RoundedRectangle(cornerRadius: 36)
+        // A circle matches the direction pad and leaves the corner free for the mode switch.
+        Circle()
             .fill(HafaTheme.surface)
             .overlay {
-                RoundedRectangle(cornerRadius: 36)
-                    .strokeBorder(HafaTheme.controlBorder, lineWidth: 1)
+                Circle().strokeBorder(HafaTheme.controlBorder, lineWidth: 1)
             }
             .overlay {
                 VStack(spacing: 12) {
@@ -358,13 +361,20 @@ struct RemoteSwipeControl: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .foregroundStyle(HafaTheme.secondaryText)
-                .padding()
+                .padding(40)
             }
             .aspectRatio(1, contentMode: .fit)
-            .contentShape(RoundedRectangle(cornerRadius: 36))
+            .contentShape(Circle())
             .gesture(
                 DragGesture(minimumDistance: 8)
                     .onChanged { value in
+                        guard isEnabled else { return }
+                        // A drag the system cancelled never reaches onEnded; a new start point
+                        // means a new drag, so stale progress cannot move the wrong way.
+                        if dragStart != value.startLocation {
+                            dragStart = value.startLocation
+                            dragProgress = RemoteSwipeProgress()
+                        }
                         for command in dragProgress.advance(
                             horizontal: value.translation.width, vertical: value.translation.height)
                         {
@@ -372,6 +382,11 @@ struct RemoteSwipeControl: View {
                         }
                     }
                     .onEnded { value in
+                        defer {
+                            dragStart = nil
+                            dragProgress = RemoteSwipeProgress()
+                        }
+                        guard isEnabled, dragStart == value.startLocation else { return }
                         if let command = dragProgress.finish(
                             horizontal: value.translation.width, vertical: value.translation.height)
                         {
@@ -392,9 +407,7 @@ struct RemoteSwipeControl: View {
             .accessibilityAction(named: "Select") { send(.select) }
             .accessibilityIdentifier("remoteSwipeControl")
             .onDisappear { stop() }
-            .onChange(of: isEnabled) { _, enabled in
-                if !enabled { stop() }
-            }
+            .onChange(of: isEnabled) { _, _ in stop() }
             .onChange(of: scenePhase) { _, phase in
                 if phase != .active { stop() }
             }
@@ -405,16 +418,19 @@ struct RemoteSwipeControl: View {
         guard isEnabled, scenePhase == .active else { return }
         stepCount += 1
         let previous = commandTask
+        let queuedGeneration = generation
         commandTask = Task { @MainActor in
             await previous?.value
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, generation == queuedGeneration else { return }
             await action(command)
         }
     }
 
     private func stop() {
+        generation += 1
         commandTask?.cancel()
         commandTask = nil
+        dragStart = nil
         dragProgress = RemoteSwipeProgress()
     }
 }
