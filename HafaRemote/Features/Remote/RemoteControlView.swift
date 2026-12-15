@@ -49,6 +49,9 @@ struct RemoteControlView: View {
     /// False while More Controls covers the remote, so a hidden remote neither starts a recovery
     /// window nor speaks over the screen in front of it.
     @State private var isVisible = false
+    /// Whether the wake row showed while the TV was last connected. A quiet reconnect keeps that
+    /// presentation, so a TV that reported power on does not gain a row when the report clears.
+    @State private var connectedShowedWakeRow: Bool?
     @State private var isShowingMoreControls = false
 
     /// How long a routine reconnect stays a quiet header status before recovery actions appear.
@@ -88,6 +91,9 @@ struct RemoteControlView: View {
             isVisible = false
             recoveryTimer?.cancel()
             recoveryTimer = nil
+        }
+        .onChange(of: isConnected ? showsWakeRowWhileConnected : nil, initial: true) { _, showed in
+            if let showed { connectedShowedWakeRow = showed }
         }
         .onChange(of: isShowingRecoveryCard) { _, isShowing in
             // The one announcement, made when the recovery controls are actually on screen.
@@ -213,7 +219,11 @@ struct RemoteControlView: View {
                 if isReconnecting { recoveryStatus }
                 recoveryControls
             }
-        } else if isConnected || !showsRecovery, powerState == .unknown, canOfferPowerOn {
+        } else if isConnected
+            ? showsWakeRowWhileConnected
+            : !showsRecovery && canOfferPowerOn
+                && (connectedShowedWakeRow ?? (powerState == .unknown))
+        {
             // Stays through a quiet reconnect so the pad does not move.
             Button {
                 powerOnTV()
@@ -684,6 +694,8 @@ struct RemoteControlView: View {
             showsRecovery = true
         }
     }
+
+    private var showsWakeRowWhileConnected: Bool { powerState == .unknown && canOfferPowerOn }
 
     /// Mirrors the banner's reconnect/offline branch.
     private var isShowingRecoveryCard: Bool {
