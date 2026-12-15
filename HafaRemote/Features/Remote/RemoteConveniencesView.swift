@@ -383,9 +383,14 @@ struct RemoteSwipeControl: View {
                     }
                     .onEnded { value in
                         guard isEnabled, !ignoresCurrentTouch else { return }
+                        // A tap is judged over the whole touch, so a swipe that returns near
+                        // its start never also selects.
+                        let wasTap =
+                            dragProgress.isTap
+                            && max(abs(value.translation.width), abs(value.translation.height)) < 10
                         let moves = dragProgress.finish(
                             horizontal: value.translation.width, vertical: value.translation.height)
-                        if moves.isEmpty, value.translation.isTap {
+                        if wasTap {
                             send(.select)
                         }
                         for command in moves { send(command) }
@@ -442,9 +447,4 @@ struct RemoteSwipeControl: View {
         dragProgress = RemoteSwipeProgress()
         if isTouching { ignoresCurrentTouch = true }
     }
-}
-
-extension CGSize {
-    /// A touch that barely moved is a tap on the swipe surface.
-    fileprivate var isTap: Bool { max(abs(width), abs(height)) < 10 }
 }

@@ -362,6 +362,25 @@ struct RemoteConvenienceTests {
         #expect(progress == RemoteSwipeProgress())
     }
 
+    @Test("Only a touch that never travelled is a tap")
+    func tapIsJudgedOverTheWholeTouch() {
+        var tap = RemoteSwipeProgress()
+        #expect(tap.advance(horizontal: 3, vertical: -2).isEmpty)
+        #expect(tap.isTap)
+
+        // Right 60 pt, then back to 4 pt from the start: one Right, and no Select.
+        var returned = RemoteSwipeProgress()
+        #expect(returned.advance(horizontal: 60, vertical: 0) == [.right])
+        #expect(returned.advance(horizontal: 4, vertical: 0).isEmpty)
+        #expect(!returned.isTap)
+
+        // Out 20 pt and back without a step is not a tap either.
+        var wobble = RemoteSwipeProgress()
+        _ = wobble.advance(horizontal: 20, vertical: 0)
+        _ = wobble.advance(horizontal: 2, vertical: 0)
+        #expect(!wobble.isTap)
+    }
+
     @Test("A curved horizontal drag never turns its drift into a vertical move")
     func curvedSwipeDoesNotDrift() {
         var progress = RemoteSwipeProgress()

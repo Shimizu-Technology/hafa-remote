@@ -252,9 +252,14 @@ struct RemoteSwipeProgress: Equatable {
     private var originX: Double = 0
     private var originY: Double = 0
     private var movedDuringDrag = false
+    private var farthestTravel: Double = 0
+
+    /// A touch that never moved more than a few points from where it started, at any moment.
+    var isTap: Bool { !movedDuringDrag && farthestTravel < 10 }
 
     mutating func advance(horizontal: Double, vertical: Double) -> [RemoteCommand] {
         guard horizontal.isFinite, vertical.isFinite else { return [] }
+        farthestTravel = max(farthestTravel, abs(horizontal), abs(vertical))
         var commands: [RemoteCommand] = []
         while commands.count < 8 {
             let dx = horizontal - originX

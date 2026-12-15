@@ -639,6 +639,15 @@ final class HafaRemoteUITests: XCTestCase {
                 XCTAssertFalse(recovery.exists, "Recovery appeared at once after returning")
                 RunLoop.current.run(until: Date().addingTimeInterval(0.2))
             }
+            // The window is real, not a hidden card: recovery shows once the reconnect is slow.
+            XCTAssertTrue(
+                recovery.waitForExistence(timeout: 4), "Recovery never appeared for a slow reconnect")
+        } else {
+            let skipped = XCTAttachment(
+                string:
+                    "Activation took \(activationDuration) s; quiet-window timing not measurable on this run")
+            skipped.lifetime = .keepAlways
+            add(skipped)
         }
         XCTAssertTrue(recovery.waitForNonExistence(timeout: 10))
         expectation(
