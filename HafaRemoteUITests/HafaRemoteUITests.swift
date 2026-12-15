@@ -25,14 +25,15 @@ final class HafaRemoteUITests: XCTestCase {
         let error = app.staticTexts["setupErrorMessage"]
         XCTAssertTrue(error.exists)
         XCTAssertTrue(error.label.contains("A different TV is using the remembered address"))
-        XCTAssertFalse(app.staticTexts["remoteTVName"].exists)
+        XCTAssertFalse(app.buttons["myTVsButton"].exists)
         recovery.tap()
 
         XCTAssertTrue(error.waitForNonExistence(timeout: 5))
         for _ in 0..<4 where !candidate.isHittable { panSetupGutter(in: app, upward: false) }
         XCTAssertTrue(candidate.isHittable)
         candidate.tap()
-        let remoteName = app.staticTexts["remoteTVName"]
+        // The TV name in the remote's header is also the switcher.
+        let remoteName = app.buttons["myTVsButton"]
         XCTAssertTrue(remoteName.waitForExistence(timeout: 5))
         XCTAssertEqual(remoteName.label, "Living Room TV")
     }
