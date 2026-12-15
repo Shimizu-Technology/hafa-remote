@@ -39,9 +39,13 @@ final class HafaRemoteConvenienceUITests: XCTestCase {
         let up = app.buttons["remote-up"]
         reveal(up, in: app)
         up.press(forDuration: 1.2)
+        // Select is a FIFO marker after every Up already admitted by the released press.
+        reveal(select, in: app, direction: .down)
+        select.tap()
         let trace = app.staticTexts["convenienceFixtureTrace"]
         let repeatObserved = expectation(
-            for: NSPredicate(format: "label BEGINSWITH %@", "up,up"), evaluatedWith: trace)
+            for: NSPredicate(format: "label BEGINSWITH %@ AND label ENDSWITH %@", "up,up", ",select"),
+            evaluatedWith: trace)
         XCTAssertEqual(XCTWaiter.wait(for: [repeatObserved], timeout: 5), .completed)
         let committedUp = trace.label
 

@@ -241,7 +241,7 @@ actor SamsungPairingCoordinator: SamsungPairingCoordinating {
     }
 
     func convenience(_ request: TVConvenienceRequest) async throws -> TVConvenienceResponse {
-        try await convenience(request) { write in try await write() }
+        try await convenience(request) { _, write in try await write() }
     }
 
     func convenience(_ request: TVConvenienceRequest, scheduleWrite: @escaping TVConvenienceWriteScheduler)

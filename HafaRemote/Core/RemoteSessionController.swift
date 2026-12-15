@@ -456,6 +456,7 @@ actor RemoteSessionController {
 
     private func queueWrite(
         scope: RemoteSessionWriteQueue.Scope, startedAt: ContinuousClock.Instant,
+        finishStartedWriteOnCancel: Bool = false,
         _ run: @escaping @Sendable (RemoteSessionWriteQueue.Entry) async throws -> Void
     ) async throws {
         try Task.checkCancellation()
@@ -464,7 +465,7 @@ actor RemoteSessionController {
         try await withTaskCancellationHandler {
             try await entry.wait()
         } onCancel: {
-            queue.cancel(entry)
+            queue.cancel(entry, unlessWriting: finishStartedWriteOnCancel)
         }
     }
 
@@ -510,11 +511,16 @@ actor RemoteSessionController {
         _ request: TVConvenienceRequest, expectedDeviceKey: String
     ) async throws -> TVConvenienceResponse {
         let scope = try requireWriteScope(expectedDeviceKey)
-        let scheduleWrite: TVConvenienceWriteScheduler = { [weak self] write in
+        // Input selection can require two fresh metadata reads before the write.
+        let transactionTimeout: Duration? =
+            if case .selectInput = request { .seconds(10) } else { nil }
+        let scheduleWrite: TVConvenienceWriteScheduler = { [weak self] kind, write in
             guard let self else { throw CancellationError() }
             let box = TVConvenienceResultBox()
-            try await self.queueWrite(scope: scope, startedAt: self.commandNow()) { entry in
-                try await self.performSend(entry, isConvenienceRequest: true, timeout: .seconds(10)) {
+            try await self.queueWrite(
+                scope: scope, startedAt: self.commandNow(), finishStartedWriteOnCancel: kind == .catalogFrame
+            ) { entry in
+                try await self.performSend(entry, isConvenienceRequest: true, timeout: transactionTimeout) {
                     let response = try await write()
                     await box.store(response)
                 }
@@ -530,6 +536,11 @@ actor RemoteSessionController {
                 return try await driver.convenience(request, scheduleWrite: scheduleWrite)
             }
             do {
+                // Samsung's app query bounds its response wait after its scheduled frame.
+                // Sony's app catalog is local.
+                if request == .apps {
+                    return try await driver.convenience(request, scheduleWrite: scheduleWrite)
+                }
                 return try await RemoteSessionTimeout.run(
                     operation: .send, timeout: .seconds(10), clock: clock
                 ) {
@@ -537,6 +548,9 @@ actor RemoteSessionController {
                 }
             } catch is RemoteSessionControllerError {
                 throw TVConvenienceError.timedOut
+            } catch let error as SamsungConnectionError where request == .apps {
+                // Preserve the outbound frame's transport failure after the write owner handles recovery.
+                throw error
             } catch let error as TVConvenienceError {
                 throw error
             } catch is CancellationError {
@@ -603,7 +617,6 @@ actor RemoteSessionController {
         timeout requestedTimeout: Duration? = nil,
         _ operation: @escaping @Sendable () async throws -> Void
     ) async throws {
-        try entry.check(now: commandNow())
         let commandGeneration = entry.scope.generation
         let activityStartedAt = entry.startedAt
         guard writeScope == entry.scope, generation == commandGeneration, peerLiveness?.isClosed != true
@@ -616,9 +629,10 @@ actor RemoteSessionController {
         let timeout = requestedTimeout ?? configuration.commandTimeout
         let execution = RemoteSessionCommandExecution()
         let task = Task {
+            let remainingAge = try entry.check(now: commandNow())
             try await RemoteSessionTimeout.runWithExtendableDeadline(
-                operation: .send, initialTimeout: entry.maximumAge, clock: clock,
-                preWriteTimeout: { execution.expireBeforeWriting() }
+                operation: .send, initialTimeout: remainingAge, clock: clock,
+                expireBeforeWriting: { execution.expireBeforeWriting() }
             ) { [self] armWriteDeadline in
                 if await peerLiveness == nil { await pauseHealthChecksForCommand() }
                 let invalidatesConnection = await driver.cancellationInvalidatesConnection()
@@ -731,9 +745,7 @@ actor RemoteSessionController {
         let commandNow = commandNow
         let queue = writeQueue
         let authorize: @Sendable () throws -> Void = {
-            try entry.check(now: commandNow())
-            guard queue.scope == entry.scope else { throw RemoteSessionPreWriteDrop() }
-            queue.beganWriting(entry)
+            try queue.beganWriting(entry, now: commandNow())
         }
         try await RemoteCommandWriteContext.$authorize.withValue(authorize, operation: operation)
     }
@@ -1433,8 +1445,7 @@ actor RemoteSessionController {
         connectionID = nil
         connectionTask?.cancel()
 
-        for task in convenienceTasks.values { task.cancel() }
-        convenienceTasks.removeAll()
+        cancelConvenienceTasks()
 
         let commandTasks = Array(commandTasks.values)
         self.commandTasks.removeAll()
@@ -1451,6 +1462,11 @@ actor RemoteSessionController {
                 _ = await task.result
             }
         }
+    }
+
+    private func cancelConvenienceTasks() {
+        for task in convenienceTasks.values { task.cancel() }
+        convenienceTasks.removeAll()
     }
 
     private func startHealthChecks(generation requestedGeneration: UUID) {
@@ -1852,6 +1868,7 @@ actor RemoteSessionController {
         } else {
             writeQueue.setScope(nil)
         }
+        if newState == .failed(.unexpected) { cancelConvenienceTasks() }
         state = newState
         failedSamsungPairingTarget = samsungRepairTarget
         publishedStateRequestID = stateRequestID
@@ -1907,7 +1924,7 @@ actor RemoteSessionController {
     }
 }
 
-private enum RemoteSessionTimeout {
+enum RemoteSessionTimeout {
     static func run<Value: Sendable>(
         operation: RemoteSessionOperation,
         timeout: Duration,
@@ -1954,7 +1971,7 @@ private enum RemoteSessionTimeout {
         operation: RemoteSessionOperation,
         initialTimeout: Duration,
         clock: any RemoteSessionClock,
-        preWriteTimeout: @escaping @Sendable () -> Bool = { false },
+        expireBeforeWriting: (@Sendable () -> Bool)? = nil,
         work:
             @escaping @Sendable (
                 @escaping @Sendable (Duration) -> Void
@@ -1963,13 +1980,16 @@ private enum RemoteSessionTimeout {
         let race = RemoteSessionTimeoutRace<Value>()
         let deadline = RemoteSessionResettableDeadline()
         let expire: @Sendable () -> Void = {
-            if preWriteTimeout() {
-                race.resolve(.failure(RemoteSessionPreWriteDrop()))
+            race.resolve(.failure(RemoteSessionControllerError.timedOut(operation)))
+        }
+        let expireInitial: @Sendable () -> Void = {
+            if let expireBeforeWriting {
+                if expireBeforeWriting() { race.resolve(.failure(RemoteSessionPreWriteDrop())) }
             } else {
-                race.resolve(.failure(RemoteSessionControllerError.timedOut(operation)))
+                expire()
             }
         }
-        deadline.arm(timeout: initialTimeout, clock: clock, onExpire: expire)
+        deadline.arm(timeout: initialTimeout, clock: clock, onExpire: expireInitial)
 
         let workTask = Task {
             do {
@@ -2145,7 +2165,7 @@ private actor RemoteSessionCommandSerializer {
 }
 
 /// Distinguishes cancelled FIFO waiters from writes that may have reached the transport.
-private final class RemoteSessionCommandExecution: @unchecked Sendable {
+final class RemoteSessionCommandExecution: @unchecked Sendable {
     private let lock = NSLock()
     private var began = false
     private var preWriteExpired = false

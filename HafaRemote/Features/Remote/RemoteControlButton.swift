@@ -48,13 +48,16 @@ struct RemoteControlButton: View {
         }
         .buttonStyle(
             RemoteControlButtonStyle(role: role, isPrimary: isPrimary, shape: shape) { pressed in
-                repeatFeedback.pressChanged(pressed && canRepeat && isEnabled && scenePhase == .active)
+                if canRepeat {
+                    repeatFeedback.pressChanged(pressed)
+                    if !isEnabled || scenePhase != .active { repeatFeedback.invalidatePress() }
+                }
             }
         )
         .buttonRepeatBehavior(canRepeat ? .enabled : .disabled)
-        .onChange(of: isEnabled) { _, enabled in if !enabled { repeatFeedback.release() } }
-        .onChange(of: scenePhase) { _, phase in if phase != .active { repeatFeedback.release() } }
-        .onDisappear { repeatFeedback.release() }
+        .onChange(of: isEnabled) { _, enabled in if !enabled { repeatFeedback.invalidatePress() } }
+        .onChange(of: scenePhase) { _, phase in if phase != .active { repeatFeedback.invalidatePress() } }
+        .onDisappear { repeatFeedback.invalidatePress() }
         .disabled(!isEnabled)
         .accessibilityLabel(accessibilityLabel)
         .accessibilityHint(accessibilityHint)
@@ -66,7 +69,9 @@ struct RemoteControlButton: View {
 
     private func sendOnce() {
         guard isEnabled, scenePhase == .active else { return }
-        action(command, canRepeat ? repeatFeedback.activation() : nil)
+        let hold = canRepeat ? repeatFeedback.activation() : nil
+        guard hold?.isActive != false else { return }
+        action(command, hold)
     }
 }
 
@@ -138,19 +143,21 @@ struct RemoteRepeatFeedback {
         if pressed {
             if hold == nil { hold = RemoteCommandHold() }
         } else {
-            release()
+            invalidatePress()
+            hold = nil
+            hasActivated = false
         }
     }
 
-    mutating func release() {
+    func invalidatePress() {
         hold?.release()
-        hold = nil
-        hasActivated = false
     }
 
     /// The first native activation is a tap. VoiceOver also uses this path without a press.
     mutating func activation() -> RemoteCommandHold? {
         guard let hold else { return nil }
+        // Keep an invalidated owner until SwiftUI reports the end of this physical press.
+        guard hold.isActive else { return hold }
         if !hasActivated {
             hasActivated = true
             return nil
@@ -230,14 +237,14 @@ struct DirectionPad: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Navigation controls")
         .accessibilityIdentifier("remoteNavigationGroup")
-        .onChange(of: isEnabled) { _, enabled in if !enabled { releaseHolds() } }
-        .onChange(of: scenePhase) { _, phase in if phase != .active { releaseHolds() } }
-        .onDisappear { releaseHolds() }
+        .onChange(of: isEnabled) { _, enabled in if !enabled { invalidatePresses() } }
+        .onChange(of: scenePhase) { _, phase in if phase != .active { invalidatePresses() } }
+        .onDisappear { invalidatePresses() }
     }
 
-    private func releaseHolds() {
+    private func invalidatePresses() {
         for sector in DirectionPadSector.allCases {
-            repeatFeedback[sector]?.release()
+            repeatFeedback[sector]?.invalidatePress()
         }
     }
 
@@ -248,6 +255,7 @@ struct DirectionPad: View {
         return Button {
             guard isEnabled, scenePhase == .active else { return }
             let hold = repeatFeedback[sector, default: RemoteRepeatFeedback()].activation()
+            guard hold?.isActive != false else { return }
             action(sector.command, hold)
         } label: {
             Image(systemName: sector.systemImage)
@@ -261,8 +269,8 @@ struct DirectionPad: View {
                 wedge: DirectionPadSectorShape(
                     sector: sector, innerRatio: Self.centerRatio, padSize: padSize, origin: box.origin)
             ) { pressed in
-                repeatFeedback[sector, default: RemoteRepeatFeedback()].pressChanged(
-                    pressed && isEnabled && scenePhase == .active)
+                repeatFeedback[sector, default: RemoteRepeatFeedback()].pressChanged(pressed)
+                if !isEnabled || scenePhase != .active { repeatFeedback[sector]?.invalidatePress() }
             }
         )
         .buttonRepeatBehavior(.enabled)

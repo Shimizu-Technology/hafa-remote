@@ -203,7 +203,8 @@
                 negotiated: negotiated)
             return television
         }
-        func send(_ command: RemoteCommand) async {
+        func send(_ command: RemoteCommand) async throws {
+            try RemoteCommandWriteContext.check()
             guard tracesHolds else {
                 await record("command:\(command.rawValue)")
                 return

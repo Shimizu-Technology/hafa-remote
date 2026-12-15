@@ -546,8 +546,13 @@ typealias SamsungMACAddressError = TVMACAddressError
 typealias PairedSamsungTV = ConnectedTV
 
 typealias TVConvenienceWrite = @Sendable () async throws -> TVConvenienceResponse
+enum TVConvenienceWriteKind: Sendable {
+    case catalogFrame
+    case mutation
+}
+
 typealias TVConvenienceWriteScheduler =
-    @Sendable (@escaping TVConvenienceWrite) async throws
+    @Sendable (TVConvenienceWriteKind, @escaping TVConvenienceWrite) async throws
     -> TVConvenienceResponse
 
 /// The command boundary between product features and a television-specific protocol.
@@ -590,7 +595,7 @@ extension TVDriver {
         async throws -> TVConvenienceResponse
     {
         if request.changesTVState {
-            return try await scheduleWrite { try await self.convenience(request) }
+            return try await scheduleWrite(.mutation) { try await self.convenience(request) }
         }
         return try await convenience(request)
     }

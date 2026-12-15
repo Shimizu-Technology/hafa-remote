@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import os
 
 @testable import HafaRemote
 
@@ -187,6 +188,44 @@ struct RemoteConvenienceTests {
         _ = await stale.result
         #expect(await coordinator.syntheticKeyboardStateForTesting().features == 615)
         try await coordinator.checkConnection()
+        await coordinator.disconnect()
+    }
+
+    @Test(
+        "Sony checks command, text and convenience writes before sending or changing IME state",
+        arguments: ["navigation", "text", "launch", "keyboard"])
+    func sonyPreWriteDropPreservesFocus(operation: String) async throws {
+        let channel = ConvenienceSonyChannel()
+        let coordinator = SonyPairingCoordinator(controlChannel: channel, keyboardPreference: { _ in true })
+        try await coordinator.installSyntheticSessionForTesting(
+            syntheticSony("synthetic-focus"), reportedFeatures: 615)
+        await channel.setBehavior(.succeed)
+        await coordinator.focusSyntheticFieldForTesting()
+        let write: () async throws -> Void = {
+            switch operation {
+            case "navigation": try await coordinator.send(.up)
+            case "text": try await coordinator.sendText(RemoteTextInput("Synthetic text"))
+            case "launch":
+                let app = try #require(TVAppShortcut.sonyConfiguredLinks.first)
+                _ = try await coordinator.convenience(.launch(app))
+            default: _ = try await coordinator.convenience(.setKeyboardEnabled(false))
+            }
+        }
+        let reject: @Sendable () throws -> Void = { throw RemoteSessionPreWriteDrop() }
+        await #expect(throws: RemoteSessionPreWriteDrop.self) {
+            try await RemoteCommandWriteContext.$authorize.withValue(reject, operation: write)
+        }
+        #expect(await channel.sentCount == 0)
+        let preserved = await coordinator.syntheticKeyboardStateForTesting()
+        #expect(preserved.enabled && preserved.hasFocus && preserved.features == 615)
+        try await coordinator.checkConnection()
+
+        let authorizations = OSAllocatedUnfairLock(initialState: 0)
+        let authorize: @Sendable () -> Void = { authorizations.withLock { $0 += 1 } }
+        try await RemoteCommandWriteContext.$authorize.withValue(authorize, operation: write)
+        #expect(authorizations.withLock { $0 } == 1)
+        #expect(await channel.sentCount == 1)
+        #expect(!(await coordinator.syntheticKeyboardStateForTesting().hasFocus))
         await coordinator.disconnect()
     }
 
@@ -413,6 +452,27 @@ struct RemoteConvenienceTests {
         #expect(feedback.ticks == 2)
     }
 
+    @Test("An invalidated physical press suppresses activations until lift", arguments: [false, true])
+    func repeatFeedbackSurvivesInactiveScene(activatedBeforeInvalidation: Bool) throws {
+        var feedback = RemoteRepeatFeedback()
+        feedback.pressChanged(true)
+        if activatedBeforeInvalidation { #expect(feedback.activation() == nil) }
+        feedback.invalidatePress()
+        let invalidActivation = feedback.activation()
+        let invalid = try #require(invalidActivation)
+        #expect(!invalid.isActive)
+        feedback.pressChanged(true)
+        #expect(feedback.activation() === invalid)
+        #expect(feedback.ticks == 0)
+
+        feedback.pressChanged(false)
+        #expect(feedback.activation() == nil)
+        feedback.pressChanged(true)
+        #expect(feedback.activation() == nil)
+        let freshRepeat = feedback.activation()
+        #expect(try #require(freshRepeat).isActive)
+    }
+
     @Test("A short flick still moves once, and runaway input is bounded")
     func swipeFlickAndBound() {
         var flick = RemoteSwipeProgress()
@@ -498,6 +558,34 @@ struct RemoteConvenienceTests {
         await query.reset()
         let apps = try await query.query(send: { await query.receive(.success([])) })
         #expect(apps.isEmpty)
+    }
+
+    @Test("Samsung checks commands, text and app frames before calling socket send")
+    func samsungWriteBoundary() async throws {
+        let order = OSAllocatedUnfairLock(initialState: [String]())
+        let transport = SamsungCommandTransport { _, _ in order.withLock { $0.append("send") } }
+        let session = URLSession(configuration: .ephemeral)
+        let url = try #require(URL(string: "wss://192.0.2.10:8002/synthetic"))
+        await transport.installSocket(
+            session.webSocketTask(with: url), in: session, liveness: TVPeerLiveness { _ in })
+        let reject: @Sendable () throws -> Void = {
+            order.withLock { $0.append("drop") }
+            throw RemoteSessionPreWriteDrop()
+        }
+        await RemoteCommandWriteContext.$authorize.withValue(reject) {
+            await #expect(throws: RemoteSessionPreWriteDrop.self) { try await transport.send(.select) }
+            await #expect(throws: RemoteSessionPreWriteDrop.self) {
+                try await transport.sendText(RemoteTextInput("Synthetic text"))
+            }
+            await #expect(throws: RemoteSessionPreWriteDrop.self) { try await transport.convenience(.apps) }
+        }
+        #expect(order.withLock { $0 } == ["drop", "drop", "drop"])
+        let authorize: @Sendable () -> Void = { order.withLock { $0.append("begin") } }
+        try await RemoteCommandWriteContext.$authorize.withValue(authorize) {
+            try await transport.send(.select)
+        }
+        #expect(order.withLock { $0 } == ["drop", "drop", "drop", "begin", "send"])
+        await transport.disconnect()
     }
 
     @Test("Vizio inputs use returned values and a freshly supplied HASHVAL")
@@ -727,7 +815,23 @@ struct RemoteConvenienceTests {
             configuration: configuration
         )
         let input = try TVInputSource(value: "HDMI-1", name: "Synthetic Console")
-        #expect(try await client.convenience(.selectInput(input)) == .sent)
+        let reject: @Sendable () throws -> Void = { throw RemoteSessionPreWriteDrop() }
+        await RemoteCommandWriteContext.$authorize.withValue(reject) {
+            await #expect(throws: RemoteSessionPreWriteDrop.self) { try await client.send(.select) }
+            #expect(probe.snapshot().isEmpty)
+            await #expect(throws: RemoteSessionPreWriteDrop.self) {
+                try await client.convenience(.selectInput(input))
+            }
+        }
+        #expect(probe.snapshot().map(\.httpMethod) == ["GET", "GET"])
+        probe.reset()
+        let authorize: @Sendable () -> Void = {
+            #expect(probe.snapshot().map(\.httpMethod) == ["GET", "GET"])
+        }
+        try await RemoteCommandWriteContext.$authorize.withValue(authorize) {
+            let response = try await client.convenience(.selectInput(input))
+            #expect(response == .sent)
+        }
         await client.disconnect()
         let requests = probe.snapshot()
         #expect(requests.map(\.httpMethod) == ["GET", "GET", "PUT"])
@@ -1043,7 +1147,7 @@ private actor ConvenienceSonySessionDriver: RemoteSessionDriving {
 private struct StartedWriteTimeoutClock: RemoteSessionClock {
     let channel: ConvenienceSonyChannel
     func sleep(for duration: Duration) async throws {
-        if duration == .seconds(10) {
+        if duration == RemoteSessionConfiguration.production.commandTimeout {
             await channel.waitUntilWriteStarted()
             try await Task.sleep(for: .milliseconds(1))
         } else {

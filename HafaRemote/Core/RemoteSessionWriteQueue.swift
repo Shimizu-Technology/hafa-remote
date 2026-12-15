@@ -43,6 +43,7 @@ final class RemoteSessionWriteQueue: Sendable {
         private struct State: Sendable {
             var task: Task<Void, Error>?
             var cancelled = false
+            var writing = false
         }
         private let state = OSAllocatedUnfairLock(initialState: State())
 
@@ -67,21 +68,32 @@ final class RemoteSessionWriteQueue: Sendable {
             if cancelled { task.cancel() }
         }
 
-        func cancel() {
-            let task = state.withLock {
-                $0.cancelled = true
-                return $0.task
+        func cancel(unlessWriting: Bool = false) {
+            let task = state.withLock { state -> Task<Void, Error>? in
+                guard !unlessWriting || !state.writing else { return nil }
+                state.cancelled = true
+                return state.task
             }
             task?.cancel()
         }
 
-        var maximumAge: Duration { hold == nil ? .seconds(3) : .milliseconds(250) }
+        private var maximumAge: Duration { hold == nil ? .seconds(3) : .milliseconds(250) }
 
-        func check(now: ContinuousClock.Instant) throws {
+        @discardableResult
+        func check(now: ContinuousClock.Instant) throws -> Duration {
             try Task.checkCancellation()
-            let age = startedAt.duration(to: now)
-            guard !state.withLock({ $0.cancelled }), hold?.isActive != false, age < maximumAge else {
+            let remaining = now.duration(to: startedAt.advanced(by: maximumAge))
+            guard !state.withLock({ $0.cancelled }), hold?.isActive != false, remaining > .zero else {
                 throw RemoteSessionPreWriteDrop()
+            }
+            return remaining
+        }
+
+        func beganWriting(now: ContinuousClock.Instant) throws {
+            try check(now: now)
+            try state.withLock {
+                guard !$0.cancelled else { throw RemoteSessionPreWriteDrop() }
+                $0.writing = true
             }
         }
 
@@ -150,7 +162,7 @@ final class RemoteSessionWriteQueue: Sendable {
         }
     }
 
-    func cancel(_ entry: Entry) {
+    func cancel(_ entry: Entry, unlessWriting: Bool = false) {
         let wasWaiting = state.withLock { state in
             guard let index = state.waiting.firstIndex(where: { $0.sequence == entry.sequence }) else {
                 return false
@@ -162,12 +174,16 @@ final class RemoteSessionWriteQueue: Sendable {
         if wasWaiting {
             entry.finish(.failure(CancellationError()))
         } else {
-            entry.cancel()
+            entry.cancel(unlessWriting: unlessWriting)
         }
     }
 
-    func beganWriting(_ entry: Entry) {
-        state.withLock { Self.clearRepeatSlot(for: entry, in: &$0) }
+    func beganWriting(_ entry: Entry, now: ContinuousClock.Instant) throws {
+        try state.withLock {
+            guard $0.scope == entry.scope else { throw RemoteSessionPreWriteDrop() }
+            try entry.beganWriting(now: now)
+            Self.clearRepeatSlot(for: entry, in: &$0)
+        }
     }
 
     func finish(_ entry: Entry, outcome: Result<Void, Error>) {

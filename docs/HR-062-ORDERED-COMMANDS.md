@@ -6,16 +6,17 @@ Keep the pad and volume rocker responsive when a write is slow. Releasing a cont
 
 ## Acceptance
 
-- The first activation is one click. A repeat has one physical hold owner, at most one pending slot, and a 250 ms expiry. Lifting, cancelling the press, leaving the remote, backgrounding, disconnecting, or changing TVs invalidates unsent repeats. Native VoiceOver activation issues one tap.
-- The session admits remote input in sequence against the presented device key and connection generation. A tap can wait up to three seconds before writing. If it expires while waiting, the session drops it silently and keeps the connection.
-- An optional catalog response waits outside the write queue. Samsung still sends discrete Click frames. A timeout after writing begins follows session recovery, and the app never replays an ambiguous write.
+- The first activation is one click. A repeat has one physical hold owner, at most one pending slot, and a 250 ms expiry. Lifting, cancelling the press, leaving the remote, backgrounding, disconnecting, or changing TVs invalidates unsent repeats. A press invalidated mid-hold stays invalid until lift. Native VoiceOver activation issues one tap.
+- The session admits remote input in sequence against the presented device key, generation, and connection ID. The three-second tap budget and the 250 ms repeat budget include time already spent in the FIFO. Pre-write expiry drops input silently. If the write takes ownership first, the stale timer is ignored and only the write deadline can trigger send recovery.
+- Samsung still sends discrete Click frames. A Samsung catalog frame has the ordinary command write deadline. Cancelling the catalog reader drops an unsent frame or lets an already-started frame run to its write deadline. After the frame completes, the catalog response has its own deadline outside the FIFO. A stalled frame triggers session recovery and the app never replays an ambiguous write.
+- Samsung, Sony, and Vizio check write authorization at the transport boundary. A dropped Sony write preserves the focused field and the live session. An unexpected session failure cancels outstanding convenience requests.
 - Power-off still commits after its own successful write if the TV closes the socket first. A peer close during an earlier ordinary write still starts recovery.
 
 ## Verification
 
-Deterministic coverage parks a write through a burst and release, delays the first preflight, parks the catalog response, expires a queued tap, and lets a timed-out write finish after cancellation. It also exercises the activation path used when VoiceOver has no physical press. The iPhone fixture test holds the pad and the volume rocker, parks each first write, releases the control, and checks the subsequent command trace.
+Manual-clock tests exercise both orders of the deadline handoff and expire a repeat still in preflight after it has spent part of its budget in the FIFO. A synthetic Samsung socket parks the outbound catalog frame and verifies that keys still flow after completion or session recovery, including when the reader cancels. Other fixtures park the catalog response, verify transport authorization for all three brands, and check queued-input cancellation and stale-scope rejection across backgrounding, disconnect, same-TV reconnect, and TV switching.
 
-The targeted macOS Swift harness passed 177 tests across the session controller, remote conveniences, and Samsung protocol suites, including the existing HR-061 lifecycle tests. The pull request records the iOS gate and simulator results.
+The iPhone fixture holds the pad and the volume rocker with their first writes parked, releases each control, and verifies Select is the next write. Its trace uses a Select after the unparked Up hold to confirm the queue has reached a stable point before recording the baseline. The pull request records the simulator results.
 
 ## Samsung Q70AA hardware verification pending
 

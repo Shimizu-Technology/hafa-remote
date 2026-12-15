@@ -147,7 +147,6 @@ actor VizioHTTPSClient: VizioHTTPClienting {
         guard let authToken else {
             throw VizioHTTPSClientError.notConnected
         }
-        try RemoteCommandWriteContext.check()
         _ = try await request(
             path: "/key_command/",
             method: "PUT",
@@ -225,6 +224,7 @@ actor VizioHTTPSClient: VizioHTTPClienting {
             request.setValue(authToken, forHTTPHeaderField: "AUTH")
         }
 
+        if method == "PUT" { try RemoteCommandWriteContext.check() }
         do {
             let (data, response) = try await session.data(for: request)
             try Task.checkCancellation()
