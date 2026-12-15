@@ -622,12 +622,24 @@ final class HafaRemoteUITests: XCTestCase {
                 || app.wait(for: .runningBackgroundSuspended, timeout: 3),
             "Home must background the app, whether iOS has suspended it yet or not"
         )
+        let activationStarted = Date()
         app.activate()
+        let activationDuration = Date().timeIntervalSince(activationStarted)
 
         let recovery = app.descendants(matching: .any)["automaticReconnectStatus"]
-        // activate() can wait for UI idleness until a quick reconnect finishes.
-        // Verify recovery completes and control returns, rather than requiring
-        // a transient banner to remain visible after activation.
+        // This fixture's reconnect takes six seconds, longer than the three-second quiet window.
+        // Returning must start a fresh window: no recovery card in the first moments back, even
+        // though the session went offline in the background. Only measurable when activation
+        // itself returned quickly.
+        if activationDuration < 1 {
+            let quietUntil = activationStarted.addingTimeInterval(2)
+            while Date() < quietUntil {
+                XCTAssertFalse(
+                    app.buttons["retryConnectionButton"].exists, "Recovery appeared at once after returning")
+                XCTAssertFalse(recovery.exists, "Recovery appeared at once after returning")
+                RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+            }
+        }
         XCTAssertTrue(recovery.waitForNonExistence(timeout: 10))
         expectation(
             for: NSPredicate(format: "label == '2'"),
@@ -1205,8 +1217,9 @@ final class HafaRemoteUITests: XCTestCase {
         XCTAssertTrue(keyboard.exists)
         XCTAssertFalse(keyboard.isEnabled)
 
+        // Recovery appears after the quiet reconnect window.
         let retry = app.buttons["retryConnectionButton"]
-        XCTAssertTrue(retry.waitForExistence(timeout: 5))
+        XCTAssertTrue(retry.waitForExistence(timeout: 8))
         retry.tap()
         let retryRecorded = expectation(
             for: NSPredicate(format: "label == %@", "retry"),

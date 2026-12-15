@@ -39,13 +39,14 @@ struct RemoteControlView: View {
     @State private var powerOnTask: Task<Void, Never>?
     @State private var powerOffTask: Task<Void, Never>?
     @State private var powerFailure: PowerFailure?
-    /// True once recovery actions are on screen; stays true through user-started retries and
-    /// wake attempts so the card does not vanish and reappear, and clears on connection.
+    /// True once the remote has been without a connection for the whole quiet window. It is a
+    /// single clock, restarted only by a connection, by returning from the background, and by
+    /// the view first appearing, so routine reconnects never move the controls and a user's own
+    /// retry or wake keeps the recovery card in place.
     @State private var showsRecovery = false
+    @State private var recoveryTimer: Task<Void, Never>?
+    @State private var wasInBackground = false
     @State private var isShowingMoreControls = false
-    /// The first seconds after returning to the app, while the session reconnects from the
-    /// offline state it published in the background.
-    @State private var isResuming = false
 
     /// How long a routine reconnect stays a quiet header status before recovery actions appear.
     static let quietReconnectWindow: Duration = .seconds(3)
@@ -76,34 +77,22 @@ struct RemoteControlView: View {
             ToolbarItem(placement: .principal) { tvSwitcher }
             ToolbarItem(placement: .topBarTrailing) { powerButton }
         }
-        .task(id: isReconnecting && !isConnected && !isAwaitingApproval) {
-            guard isReconnecting, !isConnected, !isAwaitingApproval, !showsRecovery else { return }
-            try? await Task.sleep(for: Self.quietReconnectWindow)
-            guard !Task.isCancelled else { return }
-            showsRecovery = true
-            UIAccessibility.post(
-                notification: .announcement,
-                argument: "Still reconnecting. Recovery controls are now available."
-            )
+        .onAppear {
+            if !isConnected, !showsRecovery { startRecoveryTimer() }
         }
-        .onChange(of: isOfflineWithoutRetry && !isResuming, initial: true) { _, isOffline in
-            if isOffline { showsRecovery = true }
+        .onDisappear {
+            recoveryTimer?.cancel()
+            recoveryTimer = nil
         }
         .onChange(of: scenePhase) { _, phase in
-            // Backgrounding closes the session; returning gets the same quiet window as any
-            // routine reconnect instead of inheriting the offline card.
-            if phase == .active {
-                isResuming = true
-            } else {
-                isResuming = false
-                showsRecovery = false
+            // Backgrounding closes the session; returning gets a fresh quiet window. A brief
+            // inactive phase (Control Center, a banner) changes nothing.
+            if phase == .background {
+                wasInBackground = true
+            } else if phase == .active, wasInBackground {
+                wasInBackground = false
+                restartRecoveryWindow()
             }
-        }
-        .task(id: isResuming) {
-            guard isResuming else { return }
-            try? await Task.sleep(for: Self.quietReconnectWindow)
-            guard !Task.isCancelled else { return }
-            isResuming = false
         }
         .navigationDestination(isPresented: $isShowingMoreControls) {
             if let convenienceContext {
@@ -114,26 +103,13 @@ struct RemoteControlView: View {
                 .id(convenienceContext.stableDeviceKey)
             }
         }
-        .onChange(of: isConnected) { wasConnected, isConnected in
-            if isConnected { showsRecovery = false }
+        .onChange(of: isConnected) { _, isConnected in
             if isConnected, !isPoweringOnTV {
                 if powerFailure?.operation == .powerOn {
                     powerFailure = nil
                 }
             }
-            guard wasConnected, !isConnected, !isReconnecting else { return }
-            UIAccessibility.post(
-                notification: .announcement,
-                argument: "The TV connection is offline. Recovery controls are now available."
-            )
-        }
-        .onChange(of: isReconnecting) { wasReconnecting, isReconnecting in
-            // A slow reconnect already announced its recovery controls.
-            guard wasReconnecting, !isReconnecting, !isConnected, !showsRecovery else { return }
-            UIAccessibility.post(
-                notification: .announcement,
-                argument: "The TV connection is offline. Recovery controls are now available."
-            )
+            restartRecoveryWindow()
         }
         .onChange(of: isPoweringOnTV) { _, isPoweringOnTV in
             guard isPoweringOnTV else { return }
@@ -219,12 +195,12 @@ struct RemoteControlView: View {
             recoveryStatus
         } else if isConnected, powerState == .standby {
             standbyStatus
-        } else if !isConnected, showsRecovery || (!isReconnecting && !isResuming) {
+        } else if !isConnected, showsRecovery {
             VStack(spacing: 12) {
                 if isReconnecting { recoveryStatus }
                 recoveryControls
             }
-        } else if isConnected || isReconnecting, powerState == .unknown, canPowerOnTV {
+        } else if isConnected || !showsRecovery, powerState == .unknown, canPowerOnTV {
             // Stays through a quiet reconnect so the pad does not move.
             Button {
                 powerOnTV()
@@ -677,7 +653,27 @@ struct RemoteControlView: View {
 
     private var canControlTV: Bool { isConnected && powerState != .standby }
 
-    private var isOfflineWithoutRetry: Bool { !isConnected && !isReconnecting && !isAwaitingApproval }
+    /// Hides recovery and, while there is no connection, starts the quiet window again.
+    private func restartRecoveryWindow() {
+        showsRecovery = false
+        recoveryTimer?.cancel()
+        recoveryTimer = nil
+        if !isConnected { startRecoveryTimer() }
+    }
+
+    private func startRecoveryTimer() {
+        recoveryTimer?.cancel()
+        recoveryTimer = Task { @MainActor in
+            try? await Task.sleep(for: Self.quietReconnectWindow)
+            guard !Task.isCancelled, !isConnected else { return }
+            showsRecovery = true
+            // The one announcement, made by the change that puts the controls on screen.
+            UIAccessibility.post(
+                notification: .announcement,
+                argument: "The TV is not connected. Recovery controls are now available."
+            )
+        }
+    }
 
     /// Power on is the action most likely to help when the TV is asleep or offline.
     /// `canPowerOnTV` already reflects each brand's wake path, including a saved

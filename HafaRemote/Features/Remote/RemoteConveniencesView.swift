@@ -368,8 +368,10 @@ struct RemoteSwipeControl: View {
             }
             .aspectRatio(1, contentMode: .fit)
             .contentShape(Circle())
+            // One gesture tracks the touch from finger-down, so stopping mid-touch (disconnect,
+            // background) ignores the rest of it, whether it turns into a drag or a tap.
             .gesture(
-                DragGesture(minimumDistance: 8)
+                DragGesture(minimumDistance: 0)
                     .updating($isTouching) { _, touching, _ in touching = true }
                     .onChanged { value in
                         guard isEnabled, !ignoresCurrentTouch else { return }
@@ -381,11 +383,12 @@ struct RemoteSwipeControl: View {
                     }
                     .onEnded { value in
                         guard isEnabled, !ignoresCurrentTouch else { return }
-                        for command in dragProgress.finish(
+                        let moves = dragProgress.finish(
                             horizontal: value.translation.width, vertical: value.translation.height)
-                        {
-                            send(command)
+                        if moves.isEmpty, value.translation.isTap {
+                            send(.select)
                         }
+                        for command in moves { send(command) }
                     }
             )
             .onChange(of: isTouching) { _, touching in
@@ -395,7 +398,6 @@ struct RemoteSwipeControl: View {
                     ignoresCurrentTouch = false
                 }
             }
-            .simultaneousGesture(TapGesture().onEnded { send(.select) })
             .sensoryFeedback(.selection, trigger: stepCount)
             .opacity(isEnabled ? 1 : 0.4)
             .accessibilityElement(children: .ignore)
@@ -440,4 +442,9 @@ struct RemoteSwipeControl: View {
         dragProgress = RemoteSwipeProgress()
         if isTouching { ignoresCurrentTouch = true }
     }
+}
+
+extension CGSize {
+    /// A touch that barely moved is a tap on the swipe surface.
+    fileprivate var isTap: Bool { max(abs(width), abs(height)) < 10 }
 }

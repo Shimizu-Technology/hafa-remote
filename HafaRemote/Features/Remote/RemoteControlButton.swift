@@ -162,7 +162,8 @@ struct DirectionPad: View {
     let isEnabled: Bool
     let action: @MainActor @Sendable (RemoteCommand) async -> Void
 
-    @State private var repeatFeedback = RemoteRepeatFeedback()
+    /// One counter per wedge, so overlapping presses keep their own repeat ticks.
+    @State private var repeatFeedback: [DirectionPadSector: RemoteRepeatFeedback] = [:]
 
     /// The center target's share of the pad's diameter.
     static let centerRatio: CGFloat = 0.38
@@ -204,7 +205,7 @@ struct DirectionPad: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .aspectRatio(1, contentMode: .fit)
-        .sensoryFeedback(.selection, trigger: repeatFeedback.ticks)
+        .sensoryFeedback(.selection, trigger: repeatFeedback.values.reduce(0) { $0 + $1.ticks })
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Navigation controls")
         .accessibilityIdentifier("remoteNavigationGroup")
@@ -216,7 +217,7 @@ struct DirectionPad: View {
         let symbolCenter = sector.symbolCenter(in: padSize, innerRatio: Self.centerRatio)
         return Button {
             guard isEnabled else { return }
-            repeatFeedback.recordSend()
+            repeatFeedback[sector, default: RemoteRepeatFeedback()].recordSend()
             Task { @MainActor in
                 await action(sector.command)
             }
@@ -232,7 +233,7 @@ struct DirectionPad: View {
                 wedge: DirectionPadSectorShape(
                     sector: sector, innerRatio: Self.centerRatio, padSize: padSize, origin: box.origin)
             ) { pressed in
-                repeatFeedback.pressChanged(pressed)
+                repeatFeedback[sector, default: RemoteRepeatFeedback()].pressChanged(pressed)
             }
         )
         .buttonRepeatBehavior(.enabled)
