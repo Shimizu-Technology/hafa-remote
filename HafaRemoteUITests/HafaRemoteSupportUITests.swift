@@ -15,7 +15,7 @@ final class HafaRemoteSupportUITests: XCTestCase {
         let report = app.staticTexts["diagnosticsReportPreview"]
         XCTAssertTrue(report.waitForExistence(timeout: 3))
         XCTAssertTrue(report.label.contains("No events recorded"))
-        app.navigationBars["Support Report"].buttons["Done"].tap()
+        closeReport(app)
 
         setCollection(true, toggle: toggle, in: app)
         XCTAssertEqual(toggle.value as? String, "1")
@@ -31,11 +31,11 @@ final class HafaRemoteSupportUITests: XCTestCase {
         cancelNativeShare(in: app)
         XCTAssertTrue(app.navigationBars["Support Report"].waitForExistence(timeout: 3))
         XCTAssertEqual(report.label, snapshot)
-        app.navigationBars["Support Report"].buttons["Done"].tap()
+        closeReport(app)
         tap(app.buttons["previewDiagnosticsButton"], in: app)
         XCTAssertTrue(report.waitForExistence(timeout: 3))
         XCTAssertNotEqual(report.label, snapshot, "A newly requested preview reflects later events")
-        app.navigationBars["Support Report"].buttons["Done"].tap()
+        closeReport(app)
         tap(clear, in: app)
         XCTAssertFalse(clear.isEnabled)
         assertEmptyPreview(app)
@@ -169,7 +169,14 @@ final class HafaRemoteSupportUITests: XCTestCase {
         let report = app.staticTexts["diagnosticsReportPreview"]
         XCTAssertTrue(report.waitForExistence(timeout: 3))
         XCTAssertTrue(report.label.contains("No events recorded"))
-        app.navigationBars["Support Report"].buttons["Done"].tap()
+        closeReport(app)
+    }
+    /// Waits for the report sheet to finish closing, so the next step never reads a bar that is
+    /// still animating away (a hosted-runner flake: "No matches found for Support Report").
+    @MainActor private func closeReport(_ app: XCUIApplication) {
+        let bar = app.navigationBars["Support Report"]
+        bar.buttons["Done"].tap()
+        XCTAssertTrue(bar.waitForNonExistence(timeout: 10), "The support report sheet did not close")
     }
     @MainActor private func cycleLifecycle(_ app: XCUIApplication) {
         XCUIDevice.shared.press(.home)

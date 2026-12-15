@@ -226,9 +226,14 @@ final class HafaRemoteConvenienceUITests: XCTestCase {
             panGutter(in: app, upward: direction == .up)
         }
         XCTAssertTrue(element.waitForExistence(timeout: 5))
-        // Scrolling settles asynchronously on loaded hosted runners.
-        let hittable = expectation(for: NSPredicate(format: "hittable == true"), evaluatedWith: element)
-        XCTAssertEqual(XCTWaiter.wait(for: [hittable], timeout: 5), .completed)
+        // Scrolling settles asynchronously on loaded hosted runners. If the element is still not
+        // hittable, nudge it toward the middle of the screen and wait again.
+        for _ in 0..<3 {
+            let hittable = expectation(for: NSPredicate(format: "hittable == true"), evaluatedWith: element)
+            if XCTWaiter.wait(for: [hittable], timeout: 5) == .completed { return }
+            panGutter(in: app, upward: element.frame.midY > app.frame.midY)
+        }
+        XCTFail("\(element.identifier) never became hittable after scrolling settled")
     }
     @MainActor private func launch(
         brand: String = "samsung", contentSizeCategory: String = "UICTContentSizeCategoryL",
