@@ -4,6 +4,28 @@ import Testing
 @testable import HafaRemote
 
 struct SamsungProtocolCodecTests {
+    @Test("An unauthorized Samsung frame closes liveness and rejects the pending app query")
+    func unauthorizedReaderEventEndsSession() async throws {
+        let liveness = TVPeerLiveness { _ in }
+        let query = SamsungAppListQuery()
+        let (write, didWrite) = AsyncStream<Void>.makeStream()
+        let pending = Task {
+            try await query.query(timeout: .seconds(30)) {
+                didWrite.yield()
+                didWrite.finish()
+            }
+        }
+        var writes = write.makeAsyncIterator()
+        _ = await writes.next()
+        let frame = AuthorizationRevocationFrame()
+        await SamsungCommandTransport.readEvents(liveness: liveness, query: query) {
+            try await frame.receive()
+        }
+        #expect(liveness.isClosed)
+        #expect(liveness.lastPeerResponse.sequence == 0)
+        await #expect(throws: SamsungConnectionError.denied) { try await pending.value }
+    }
+
     @Test("Samsung app socket write failures retain typed reconnect behavior")
     func appWriteFailureRecovers() async {
         await #expect(throws: SamsungConnectionError.unavailable) {
@@ -631,6 +653,39 @@ struct SamsungCommandSerializerTests {
 }
 
 struct SamsungPingProbeTests {
+    @Test("The Samsung transport rejects the old generation while a current socket is installed")
+    func transportRejectsStaleGeneration() async throws {
+        let old = TVPeerLiveness { _ in }
+        let current = TVPeerLiveness { _ in }
+        let url = try #require(URL(string: "wss://192.0.2.62:8002"))
+        let transport = SamsungCommandTransport()
+        let oldSession = URLSession(configuration: .ephemeral)
+        await transport.installSocket(oldSession.webSocketTask(with: url), in: oldSession, liveness: old)
+        #expect(await transport.peerLiveness() === old)
+        await transport.disconnect()
+        #expect(old.isClosed)
+
+        let currentSession = URLSession(configuration: .ephemeral)
+        await transport.installSocket(
+            currentSession.webSocketTask(with: url), in: currentSession, liveness: current)
+        #expect(await transport.peerLiveness() === current)
+
+        // Cancellation distinguishes the current generation without sending a ping on the suspended task.
+        let check = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await #expect(throws: SamsungConnectionError.notConnected) {
+                try await transport.checkConnection(generation: old.generation)
+            }
+            await #expect(throws: CancellationError.self) {
+                try await transport.checkConnection(generation: current.generation)
+            }
+        }
+        await check.value
+        #expect(!current.isClosed)
+        #expect(current.lastPeerResponse.sequence == 0)
+        await transport.disconnect()
+    }
+
     @Test("The transport converts a pong error to unavailable")
     func transportConvertsPongError() async {
         await #expect(throws: SamsungConnectionError.unavailable) {
@@ -737,6 +792,35 @@ private enum SyntheticSamsungPingError: Error {
 }
 
 struct SamsungTrustPolicyTests {
+    @Test(
+        "Samsung WebSocket delegate closure and completion both signal terminal liveness",
+        arguments: [true, false])
+    func trustDelegateReportsSocketClosure(closeFrame: Bool) async throws {
+        let liveness = TVPeerLiveness { _ in }
+        let address = try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.63")
+        let delegate = SamsungTrustDelegate(
+            address: address, mode: .firstPairingRequiringOnTVApproval, onWebSocketClosed: liveness.close)
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let url = try #require(URL(string: "wss://192.0.2.63:8002"))
+        let socket = session.webSocketTask(with: url)
+        delegate.urlSession(session, task: session.dataTask(with: url), didCompleteWithError: nil)
+        #expect(!liveness.isClosed)
+
+        if closeFrame {
+            delegate.urlSession(session, webSocketTask: socket, didCloseWith: .normalClosure, reason: nil)
+        } else {
+            delegate.urlSession(session, task: socket, didCompleteWithError: URLError(.networkConnectionLost))
+        }
+        #expect(liveness.isClosed)
+        if liveness.isClosed {
+            var closes = liveness.closeEvents.makeAsyncIterator()
+            let first: Void? = await closes.next()
+            let second: Void? = await closes.next()
+            #expect(first != nil && second == nil)
+        }
+    }
+
     private let firstFingerprint = Data(repeating: 1, count: 32)
     private let otherFingerprint = Data(repeating: 2, count: 32)
 
@@ -824,7 +908,7 @@ struct SamsungTrustPolicyTests {
     }
 }
 
-private final class SamsungPingProbeHarness: @unchecked Sendable {
+final class SamsungPingProbeHarness: @unchecked Sendable {
     private let lock = NSLock()
     private var callback: (@Sendable (Error?) -> Void)?
     let callbackInstalled: AsyncStream<Void>
@@ -833,6 +917,8 @@ private final class SamsungPingProbeHarness: @unchecked Sendable {
     init() {
         (callbackInstalled, callbackInstalledContinuation) = AsyncStream.makeStream()
     }
+
+    var hasPendingCallback: Bool { lock.withLock { callback != nil } }
 
     func install(_ callback: @escaping @Sendable (Error?) -> Void) {
         lock.lock()
@@ -948,5 +1034,15 @@ private actor OwnershipHandoffGate {
         secondOwnerContinuation?.resume()
         secondOwnerContinuation = nil
         secondOwnerAcquiredContinuation.finish()
+    }
+}
+
+private actor AuthorizationRevocationFrame {
+    private var didDeliver = false
+
+    func receive() throws -> URLSessionWebSocketTask.Message {
+        guard !didDeliver else { throw URLError(.networkConnectionLost) }
+        didDeliver = true
+        return .string(#"{"event":"ms.channel.unauthorized","data":{}}"#)
     }
 }

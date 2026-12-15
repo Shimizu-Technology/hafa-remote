@@ -170,6 +170,79 @@ struct TVSessionObservation: Equatable, Sendable {
     }
 }
 
+/// Shared by one authenticated socket and the controller that observes it.
+/// A terminal event is buffered even if the socket closes before subscription.
+final class TVPeerLiveness: @unchecked Sendable {
+    struct Response: Sendable {
+        let sequence: UInt64
+        let receivedAt: ContinuousClock.Instant
+    }
+
+    let generation = UUID()
+    let closeEvents: AsyncStream<Void>
+    private let continuation: AsyncStream<Void>.Continuation
+    private let probe: @Sendable (UUID) async throws -> Void
+    private let lock = NSLock()
+    private var closed = false
+    private var lastResponse = Response(sequence: 0, receivedAt: .now)
+
+    init(probe: @escaping @Sendable (UUID) async throws -> Void) {
+        self.probe = probe
+        (closeEvents, continuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
+    }
+
+    var isClosed: Bool { lock.withLock { closed } }
+    var lastPeerResponse: Response { lock.withLock { lastResponse } }
+
+    /// Linearizes publishing a newly connected session with terminal socket events.
+    func withOpenPeer(_ work: () -> Void) -> Bool {
+        lock.withLock {
+            guard !closed else { return false }
+            work()
+            return true
+        }
+    }
+
+    func checkConnection() async throws {
+        try Task.checkCancellation()
+        guard !isClosed else { throw TVSessionDriverError.notConnected }
+        try await probe(generation)
+        try Task.checkCancellation()
+        guard !isClosed else { throw TVSessionDriverError.notConnected }
+        recordResponse()
+    }
+
+    func recordResponse() {
+        lock.withLock {
+            guard !closed else { return }
+            lastResponse = Response(sequence: lastResponse.sequence + 1, receivedAt: .now)
+        }
+    }
+
+    func close() {
+        _ = close(ifResponseSequence: nil)
+    }
+
+    /// Commit the timeout only if a peer response has not won the race.
+    func expire(ifResponseSequence expectedSequence: UInt64) -> Bool {
+        close(ifResponseSequence: expectedSequence)
+    }
+
+    private func close(ifResponseSequence expectedSequence: UInt64?) -> Bool {
+        let didClose = lock.withLock {
+            guard !closed, expectedSequence == nil || expectedSequence == lastResponse.sequence else {
+                return false
+            }
+            closed = true
+            return true
+        }
+        guard didClose else { return false }
+        continuation.yield()
+        continuation.finish()
+        return true
+    }
+}
+
 /// One actor owns protocol observations; slow consumers receive only the newest value.
 actor TVSessionObservationBroadcaster {
     private var current: TVSessionObservation?
@@ -479,6 +552,7 @@ protocol TVDriver: Sendable {
 
     /// Verifies that the active control session is still usable without changing TV state.
     func checkConnection() async throws
+    func peerLiveness() async -> TVPeerLiveness?
 
     /// Reads protocol evidence without inferring screen state from socket liveness.
     func sessionObservation() async throws -> TVSessionObservation?
@@ -509,6 +583,7 @@ extension TVDriver {
     }
 
     func checkConnection() async throws {}
+    func peerLiveness() async -> TVPeerLiveness? { nil }
 
     func sendText(_ input: RemoteTextInput) async throws {
         throw TVDriverError.unsupportedTextInput

@@ -216,6 +216,11 @@ actor MultiBrandSessionDriver: RemoteSessionDriving {
         }
     }
 
+    func peerLiveness() async -> TVPeerLiveness? {
+        guard activeBrand == .samsung else { return nil }
+        return await samsung.peerLiveness()
+    }
+
     func forget(addressText: String) async throws {
         try await forget(addressText: addressText, reportedDeviceID: nil, brand: .samsung)
     }
