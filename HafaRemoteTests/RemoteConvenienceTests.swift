@@ -358,7 +358,7 @@ struct RemoteConvenienceTests {
         // Changing direction mid-drag measures from the last step, not the start.
         #expect(progress.advance(horizontal: 300, vertical: -60) == [.up])
         // A drag that already moved does not add a flick when it ends.
-        #expect(progress.finish(horizontal: 300, vertical: -60) == nil)
+        #expect(progress.finish(horizontal: 300, vertical: -60).isEmpty)
         #expect(progress == RemoteSwipeProgress())
     }
 
@@ -372,16 +372,23 @@ struct RemoteConvenienceTests {
         #expect(commands == [.right, .right, .right, .right])
     }
 
-    @Test("A held control ticks only for repeats close together")
+    @Test("A held control ticks for its repeats; a new press starts over")
     func repeatFeedbackTicks() {
         var feedback = RemoteRepeatFeedback()
-        let start = ContinuousClock.now
-        feedback.recordSend(at: start)
+        feedback.pressChanged(true)
+        feedback.recordSend()
         #expect(feedback.ticks == 0)
-        feedback.recordSend(at: start + .milliseconds(100))
-        feedback.recordSend(at: start + .milliseconds(200))
+        feedback.recordSend()
+        feedback.recordSend()
         #expect(feedback.ticks == 2)
-        feedback.recordSend(at: start + .seconds(2))
+        feedback.pressChanged(false)
+        // Two quick separate taps: each is a new press, so neither ticks.
+        feedback.pressChanged(true)
+        feedback.pressChanged(false)
+        feedback.recordSend()
+        feedback.pressChanged(true)
+        feedback.pressChanged(false)
+        feedback.recordSend()
         #expect(feedback.ticks == 2)
     }
 
@@ -389,7 +396,12 @@ struct RemoteConvenienceTests {
     func swipeFlickAndBound() {
         var flick = RemoteSwipeProgress()
         #expect(flick.advance(horizontal: 0, vertical: 30).isEmpty)
-        #expect(flick.finish(horizontal: 0, vertical: 30) == .down)
+        #expect(flick.finish(horizontal: 0, vertical: 30) == [.down])
+
+        // The release sample can complete one more step after the last change.
+        var lastStep = RemoteSwipeProgress()
+        #expect(lastStep.advance(horizontal: 110, vertical: 0) == [.right])
+        #expect(lastStep.finish(horizontal: 114, vertical: 0) == [.right])
 
         var runaway = RemoteSwipeProgress()
         #expect(runaway.advance(horizontal: 10_000, vertical: 0).count == 8)

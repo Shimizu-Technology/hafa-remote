@@ -342,7 +342,10 @@ struct RemoteSwipeControl: View {
     /// Bumped by `stop()`; every queued move checks it, so stopping cancels the whole queue.
     @State private var generation = 0
     @State private var dragProgress = RemoteSwipeProgress()
-    @State private var dragStart: CGPoint?
+    /// True for the whole life of one touch, and reset by SwiftUI even when the system cancels it.
+    @GestureState private var isTouching = false
+    /// Set when the remote stops mid-touch; the rest of that touch is ignored.
+    @State private var ignoresCurrentTouch = false
     @State private var stepCount = 0
 
     var body: some View {
@@ -367,14 +370,9 @@ struct RemoteSwipeControl: View {
             .contentShape(Circle())
             .gesture(
                 DragGesture(minimumDistance: 8)
+                    .updating($isTouching) { _, touching, _ in touching = true }
                     .onChanged { value in
-                        guard isEnabled else { return }
-                        // A drag the system cancelled never reaches onEnded; a new start point
-                        // means a new drag, so stale progress cannot move the wrong way.
-                        if dragStart != value.startLocation {
-                            dragStart = value.startLocation
-                            dragProgress = RemoteSwipeProgress()
-                        }
+                        guard isEnabled, !ignoresCurrentTouch else { return }
                         for command in dragProgress.advance(
                             horizontal: value.translation.width, vertical: value.translation.height)
                         {
@@ -382,29 +380,38 @@ struct RemoteSwipeControl: View {
                         }
                     }
                     .onEnded { value in
-                        defer {
-                            dragStart = nil
-                            dragProgress = RemoteSwipeProgress()
-                        }
-                        guard isEnabled, dragStart == value.startLocation else { return }
-                        if let command = dragProgress.finish(
+                        guard isEnabled, !ignoresCurrentTouch else { return }
+                        for command in dragProgress.finish(
                             horizontal: value.translation.width, vertical: value.translation.height)
                         {
                             send(command)
                         }
                     }
             )
+            .onChange(of: isTouching) { _, touching in
+                // Every touch, finished or cancelled, starts the next one from zero.
+                if !touching {
+                    dragProgress = RemoteSwipeProgress()
+                    ignoresCurrentTouch = false
+                }
+            }
             .simultaneousGesture(TapGesture().onEnded { send(.select) })
             .sensoryFeedback(.selection, trigger: stepCount)
             .opacity(isEnabled ? 1 : 0.4)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Swipe navigation")
             .accessibilityHint("Use direction buttons for individual accessible direction controls.")
-            .accessibilityAction(named: "Up") { send(.up) }
-            .accessibilityAction(named: "Down") { send(.down) }
-            .accessibilityAction(named: "Left") { send(.left) }
-            .accessibilityAction(named: "Right") { send(.right) }
-            .accessibilityAction(named: "Select") { send(.select) }
+            .accessibilityActions {
+                // Offline, VoiceOver hears a dimmed control instead of actions that do nothing.
+                if isEnabled {
+                    Button("Up") { send(.up) }
+                    Button("Down") { send(.down) }
+                    Button("Left") { send(.left) }
+                    Button("Right") { send(.right) }
+                    Button("Select") { send(.select) }
+                }
+            }
+            .accessibilityValue(isEnabled ? "" : "Unavailable")
             .accessibilityIdentifier("remoteSwipeControl")
             .onDisappear { stop() }
             .onChange(of: isEnabled) { _, _ in stop() }
@@ -430,7 +437,7 @@ struct RemoteSwipeControl: View {
         generation += 1
         commandTask?.cancel()
         commandTask = nil
-        dragStart = nil
         dragProgress = RemoteSwipeProgress()
+        if isTouching { ignoresCurrentTouch = true }
     }
 }

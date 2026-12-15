@@ -11,7 +11,9 @@ Simulator captures of the redesigned remote. All TV names and models are synthet
 | `reconnecting-slow.png` | iPhone 17 Pro, iOS 26.5 | After the quiet window: recovery actions appear |
 | `offline.png` | iPhone 17 Pro, iOS 26.5 | Offline with wake available |
 | `standby.png` | iPhone 17 Pro, iOS 26.5 | Connected, TV in standby |
-| `largest-text.png` | iPhone 17 Pro, iOS 26.5 | Accessibility XXXL |
+| `largest-text.png` | iPhone 17 Pro, iOS 26.5 | Accessibility XXXL, top of the scrolling fallback |
+| `largest-text-scrolled.png` | iPhone 17 Pro, iOS 26.5 | Accessibility XXXL, scrolled: the 2×2 Back/Home/Keyboard/More grid, playback and volume |
+| `swipe-mode.png` | iPhone 17 Pro, iOS 26.5 | The circular swipe surface with the mode switch at its corner |
 | `iphone-se-1x.png` | iPhone SE (3rd generation), iOS 18.5 | Connected saved TV; every control fits without scrolling |
 
 The two `-1x` captures come from the working build before the final spacing commit; the reconnect window is shorter than an app relaunch through the capture tool, so the quiet state could not be recaptured on the final build. The layout logic they show is unchanged. Every other capture is from the PR head build.

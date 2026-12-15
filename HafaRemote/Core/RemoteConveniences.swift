@@ -285,10 +285,13 @@ struct RemoteSwipeProgress: Equatable {
         return commands
     }
 
-    mutating func finish(horizontal: Double, vertical: Double) -> RemoteCommand? {
+    /// Applies the release sample, so a last full step is never dropped, then turns a drag that
+    /// never moved into one flick.
+    mutating func finish(horizontal: Double, vertical: Double) -> [RemoteCommand] {
         defer { self = RemoteSwipeProgress() }
-        guard !movedDuringDrag else { return nil }
-        return RemoteSwipeMapping.command(horizontal: horizontal, vertical: vertical)
+        let commands = advance(horizontal: horizontal, vertical: vertical)
+        guard commands.isEmpty, !movedDuringDrag else { return commands }
+        return RemoteSwipeMapping.command(horizontal: horizontal, vertical: vertical).map { [$0] } ?? []
     }
 }
 

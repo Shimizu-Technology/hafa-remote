@@ -569,6 +569,13 @@ final class HafaRemoteUITests: XCTestCase {
         XCTAssertEqual(tvName.label, "Living Room TV")
         XCTAssertGreaterThanOrEqual(tvName.frame.width, 44)
         XCTAssertGreaterThanOrEqual(tvName.frame.height, 44)
+        // Both the name line and the status line open the switcher.
+        for line in [0.2, 0.85] {
+            tvName.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: line)).tap()
+            XCTAssertTrue(app.navigationBars["My TVs"].waitForExistence(timeout: 5))
+            app.buttons["Done"].tap()
+            XCTAssertTrue(app.navigationBars["My TVs"].waitForNonExistence(timeout: 5))
+        }
         let status = app.staticTexts["remoteConnectionStatus"]
         expectation(
             for: NSPredicate(format: "label == 'Connected'"), evaluatedWith: status)
@@ -585,7 +592,8 @@ final class HafaRemoteUITests: XCTestCase {
 
         expectation(for: NSPredicate(format: "label == 'Connecting'"), evaluatedWith: status)
         waitForExpectations(timeout: 5)
-        XCTAssertTrue(app.staticTexts["Side Door TV"].waitForExistence(timeout: 5))
+        expectation(for: NSPredicate(format: "label == 'Side Door TV'"), evaluatedWith: tvName)
+        waitForExpectations(timeout: 5)
         expectation(
             for: NSPredicate(format: "label == 'Connected'"), evaluatedWith: status)
         waitForExpectations(timeout: 15)
@@ -706,7 +714,9 @@ final class HafaRemoteUITests: XCTestCase {
         let sonyRow = app.buttons["myTVRow-sony:fixture-sony"]
         XCTAssertTrue(sonyRow.waitForExistence(timeout: 5))
         app.buttons["Done"].tap()
-        XCTAssertTrue(app.staticTexts["Side Door TV"].waitForExistence(timeout: 5))
+        expectation(
+            for: NSPredicate(format: "label == 'Side Door TV'"), evaluatedWith: app.buttons["myTVsButton"])
+        waitForExpectations(timeout: 5)
         let status = app.staticTexts["remoteConnectionStatus"]
         expectation(
             for: NSPredicate(format: "label == 'Connected'"), evaluatedWith: status)
@@ -928,11 +938,13 @@ final class HafaRemoteUITests: XCTestCase {
         let app = launchRemoteHarness()
         XCTAssertTrue(app.buttons["remote-select"].waitForExistence(timeout: 5))
         XCTAssertEqual(app.scrollViews.count, 0, "The remote should only scroll as a fallback")
+        // The connection state is drawn as text, not only as an icon (toolbars default to icons).
+        XCTAssertGreaterThan(app.staticTexts["remoteConnectionStatus"].frame.width, 40)
         let barBottom = app.navigationBars.firstMatch.frame.maxY
         for identifier in [
             "remote-up", "remote-left", "remote-select", "remote-right", "remote-down", "remote-back",
             "remote-home", "remote-keyboard", "remote-rewind", "remote-play", "remote-pause",
-            "remote-fastForward", "remote-volumeDown", "remote-volumeUp", "remote-mute",
+            "remote-fastForward", "remote-volumeDown", "remote-volumeUp", "remote-mute", "remoteMoreControls",
         ] {
             let control = app.buttons[identifier]
             XCTAssertTrue(control.exists, identifier)
@@ -943,7 +955,18 @@ final class HafaRemoteUITests: XCTestCase {
             XCTAssertGreaterThanOrEqual(control.frame.height, 44, identifier)
         }
         // Each half of the volume rocker takes the whole half, not a square in its middle.
-        XCTAssertGreaterThan(app.buttons["remote-volumeUp"].frame.width, 100)
+        let volumeUp = app.buttons["remote-volumeUp"]
+        XCTAssertGreaterThan(volumeUp.frame.width, 100)
+        let commandOutput = app.staticTexts["lastRemoteCommand"]
+        for (button, expected) in [(app.buttons["remote-volumeDown"], "volumeDown"), (volumeUp, "volumeUp")] {
+            for edge in [0.08, 0.92] {
+                app.buttons["remote-mute"].tap()
+                button.coordinate(withNormalizedOffset: CGVector(dx: edge, dy: 0.5)).tap()
+                let delivered = expectation(
+                    for: NSPredicate(format: "label == %@", expected), evaluatedWith: commandOutput)
+                wait(for: [delivered], timeout: 5)
+            }
+        }
     }
 
     /// Each quarter of the circular pad, including its diagonal edges, sends its own direction.

@@ -43,7 +43,11 @@ struct RemoteControlButton: View {
             .remoteSymbolSizeLimit()
             .frame(minWidth: max(size, 44), maxWidth: fillsWidth ? .infinity : nil, minHeight: max(size, 44))
         }
-        .buttonStyle(RemoteControlButtonStyle(role: role, isPrimary: isPrimary, shape: shape))
+        .buttonStyle(
+            RemoteControlButtonStyle(role: role, isPrimary: isPrimary, shape: shape) { pressed in
+                repeatFeedback.pressChanged(pressed)
+            }
+        )
         .buttonRepeatBehavior(repeatsWhileHeld && command.supportsRepeat ? .enabled : .disabled)
         .disabled(!isEnabled)
         .accessibilityLabel(accessibilityLabel)
@@ -68,6 +72,7 @@ struct RemoteControlButtonStyle: ButtonStyle {
     var role: ButtonRole? = nil
     var isPrimary = false
     var shape: RemoteControlShape = .roundedRectangle
+    var onPressChange: (@MainActor (Bool) -> Void)? = nil
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
@@ -80,6 +85,7 @@ struct RemoteControlButtonStyle: ButtonStyle {
             .opacity(isEnabled ? 1 : 0.42)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
             .remotePressFeedback(isPressed: configuration.isPressed)
+            .onChange(of: configuration.isPressed) { _, pressed in onPressChange?(pressed) }
     }
 
     @ViewBuilder
@@ -116,17 +122,21 @@ struct RemoteControlButtonStyle: ButtonStyle {
     }
 }
 
-/// Counts the repeats of a held control, so each step after the first gets a light tick; the
-/// first step already played the touch-down tap.
+/// Counts the repeats of one held press, so each step after the first gets a light tick; the
+/// first step already played the touch-down tap, and a new press starts over.
 struct RemoteRepeatFeedback {
-    static let repeatWindow: Duration = .milliseconds(700)
-
     private(set) var ticks = 0
-    private var lastSend: ContinuousClock.Instant?
+    private var isPressed = false
+    private var sendsInPress = 0
 
-    mutating func recordSend(at now: ContinuousClock.Instant = .now) {
-        if let lastSend, now - lastSend < Self.repeatWindow { ticks += 1 }
-        lastSend = now
+    mutating func pressChanged(_ pressed: Bool) {
+        if pressed { sendsInPress = 0 }
+        isPressed = pressed
+    }
+
+    mutating func recordSend() {
+        if isPressed, sendsInPress > 0 { ticks += 1 }
+        sendsInPress += 1
     }
 }
 
@@ -221,7 +231,9 @@ struct DirectionPad: View {
             DirectionPadSectorStyle(
                 wedge: DirectionPadSectorShape(
                     sector: sector, innerRatio: Self.centerRatio, padSize: padSize, origin: box.origin)
-            )
+            ) { pressed in
+                repeatFeedback.pressChanged(pressed)
+            }
         )
         .buttonRepeatBehavior(.enabled)
         .disabled(!isEnabled)
@@ -368,6 +380,7 @@ private struct DirectionPadSectorStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
 
     let wedge: DirectionPadSectorShape
+    let onPressChange: @MainActor (Bool) -> Void
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
@@ -379,5 +392,6 @@ private struct DirectionPadSectorStyle: ButtonStyle {
             .opacity(isEnabled ? 1 : 0.42)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.1), value: configuration.isPressed)
             .remotePressFeedback(isPressed: configuration.isPressed)
+            .onChange(of: configuration.isPressed) { _, pressed in onPressChange(pressed) }
     }
 }

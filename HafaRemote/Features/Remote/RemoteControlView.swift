@@ -4,6 +4,7 @@ import UIKit
 struct RemoteControlView: View {
     @Environment(\.openURL) private var openURL
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.scenePhase) private var scenePhase
 
     let tvName: String
     let modelName: String
@@ -42,6 +43,9 @@ struct RemoteControlView: View {
     /// wake attempts so the card does not vanish and reappear, and clears on connection.
     @State private var showsRecovery = false
     @State private var isShowingMoreControls = false
+    /// The first seconds after returning to the app, while the session reconnects from the
+    /// offline state it published in the background.
+    @State private var isResuming = false
 
     /// How long a routine reconnect stays a quiet header status before recovery actions appear.
     static let quietReconnectWindow: Duration = .seconds(3)
@@ -82,8 +86,24 @@ struct RemoteControlView: View {
                 argument: "Still reconnecting. Recovery controls are now available."
             )
         }
-        .onChange(of: isOfflineWithoutRetry, initial: true) { _, isOffline in
+        .onChange(of: isOfflineWithoutRetry && !isResuming, initial: true) { _, isOffline in
             if isOffline { showsRecovery = true }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // Backgrounding closes the session; returning gets the same quiet window as any
+            // routine reconnect instead of inheriting the offline card.
+            if phase == .active {
+                isResuming = true
+            } else {
+                isResuming = false
+                showsRecovery = false
+            }
+        }
+        .task(id: isResuming) {
+            guard isResuming else { return }
+            try? await Task.sleep(for: Self.quietReconnectWindow)
+            guard !Task.isCancelled else { return }
+            isResuming = false
         }
         .navigationDestination(isPresented: $isShowingMoreControls) {
             if let convenienceContext {
@@ -108,7 +128,8 @@ struct RemoteControlView: View {
             )
         }
         .onChange(of: isReconnecting) { wasReconnecting, isReconnecting in
-            guard wasReconnecting, !isReconnecting, !isConnected else { return }
+            // A slow reconnect already announced its recovery controls.
+            guard wasReconnecting, !isReconnecting, !isConnected, !showsRecovery else { return }
             UIAccessibility.post(
                 notification: .announcement,
                 argument: "The TV connection is offline. Recovery controls are now available."
@@ -198,20 +219,24 @@ struct RemoteControlView: View {
             recoveryStatus
         } else if isConnected, powerState == .standby {
             standbyStatus
-        } else if !isConnected, !isReconnecting || showsRecovery {
+        } else if !isConnected, showsRecovery || (!isReconnecting && !isResuming) {
             VStack(spacing: 12) {
                 if isReconnecting { recoveryStatus }
                 recoveryControls
             }
         } else if isConnected || isReconnecting, powerState == .unknown, canPowerOnTV {
             // Stays through a quiet reconnect so the pad does not move.
-            Button("Screen dark? Turn On TV", systemImage: "power") { powerOnTV() }
-                .font(.subheadline)
-                .frame(minHeight: 44)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .disabled(isPoweringOnTV || isPoweringOffTV)
-                .accessibilityHint("TV power is unknown. Sends an explicit power-on action.")
-                .accessibilityIdentifier("remote-explicitPowerOn")
+            Button {
+                powerOnTV()
+            } label: {
+                Label("Screen dark? Turn On TV", systemImage: "power")
+                    .font(.subheadline)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .disabled(isPoweringOnTV || isPoweringOffTV)
+            .accessibilityHint("TV power is unknown. Sends an explicit power-on action.")
+            .accessibilityIdentifier("remote-explicitPowerOn")
         }
     }
 
@@ -238,6 +263,8 @@ struct RemoteControlView: View {
             } icon: {
                 Image(systemName: statusSymbol).accessibilityHidden(true)
             }
+            // Toolbars show labels as icons only by default; the state must be readable as text.
+            .labelStyle(.titleAndIcon)
             .font(.caption2.weight(.semibold))
             .foregroundStyle(isConnected && powerState != .standby ? HafaTheme.accent : HafaTheme.warning)
             .lineLimit(1)
@@ -849,7 +876,11 @@ private struct PowerFailure: Identifiable {
                     powerOnWasVerified: false,
                     powerOnHelpText: "Requires the TV's network standby setting.",
                     powerOnFailureText: "The TV did not respond to power on.",
-                    powerOffFailureText: "Hafa Remote could not deliver power off."
+                    powerOffFailureText: "Hafa Remote could not deliver power off.",
+                    // More Controls is part of the everyday layout, so the harness shows it too.
+                    convenienceContext: RemoteConvenienceContext(
+                        stableDeviceKey: "samsung:synthetic-harness", brand: .samsung
+                    ) { _ in throw TVConvenienceError.unavailable }
                 ) { command in
                     lastCommand = command.rawValue
                 } textAction: { input in

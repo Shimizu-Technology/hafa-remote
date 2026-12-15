@@ -7,14 +7,14 @@ The everyday remote was about 1.6 screens tall on a 6.3-inch iPhone. Back and Ho
 - **Layout.** One fixed surface: the status banner (only when something needs a decision), the navigation area, Back/Home/Keyboard/More, playback, then a volume rocker with Mute nearest the thumb. `ViewThatFits` tries pad diameters of 330, 290, 250 and 220 points before falling back to scrolling, so an iPhone SE keeps every control on screen. At accessibility text sizes the pad is 360 points and the remote scrolls.
 - **Circular pad.** Each direction owns a quarter of the ring, laid out in its own bounding box with a wedge-shaped content shape, so hit areas never overlap the center OK and each direction's accessibility frame is its own. VoiceOver labels, hints, identifiers and hold-to-repeat are unchanged.
 - **Header.** The TV name in the navigation bar is the TV switcher (`myTVsButton`); the connection state sits under it with a symbol and text, never color alone. Power moves to the bar and keeps its confirmation. "Connected" no longer appends "TV power unknown". The connection makes no claim about the screen, and "Screen dark? Turn On TV" still covers that case.
-- **Reconnect without a jump.** A routine reconnect shows only "Reconnecting…" in the header for three seconds, with the controls in place and disabled. Recovery actions appear after that, or immediately when the TV is offline, asleep or waiting for approval.
-- **Feel.** Every control plays a light haptic on touch-down, before the command is sent on release. The swipe pad sends one move per 56 points of travel while the finger is down, keeps every step in order behind the previous one, and still turns a short flick into one move. The choice between the pad and the swipe surface is a corner button and is remembered.
+- **Reconnect without a jump.** A routine reconnect, including the one after returning to the app, shows only "Reconnecting…" in the header for three seconds, with the controls in place and disabled. Recovery actions appear after that (VoiceOver announces them once), or immediately when the TV is offline, asleep or waiting for approval. Once they are on screen, a retry or wake the user starts keeps them there until the TV connects.
+- **Feel.** Every control plays a light haptic on touch-down, before the command is sent on release, and a held control ticks on each repeat of that press. The circular swipe surface sends one move per 56 points of travel while the finger is down, re-anchors the other axis on each step so a thumb's arc does not add a sideways move, keeps every step in order behind the previous one, and turns a short flick into one move. Stopping (disconnect, background, switching modes) cancels every queued move and ignores the rest of that touch. The choice between the pad and the swipe surface is a corner button and is remembered.
 
 Large text keeps symbols inside their fixed-size controls (the controls grow instead), and captions wrap. Debug UI-test launches clear the remembered swipe choice so one test cannot change another's starting layout.
 
 ## Verification
 
-- `./scripts/gate.sh` on the PR head.
+- `./scripts/gate.sh` phases on the PR head through GitHub CI, plus the affected unit and UI tests locally.
 - New UI test `testCircularPadWedgesSendTheirDirections` taps each wedge, the center and two points near wedge boundaries.
 - New unit tests cover continuous swipe steps, direction changes mid-drag, the end-of-drag flick and the runaway bound.
 - Existing tests now expect "Connected", the header switcher and the mode toggle.
