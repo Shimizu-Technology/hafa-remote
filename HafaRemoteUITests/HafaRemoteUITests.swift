@@ -1018,7 +1018,8 @@ final class HafaRemoteUITests: XCTestCase {
         XCTAssertTrue(keyboard.isEnabled)
     }
 
-    /// Large-text volume actions form an aligned column and keep their semantic dispatch.
+    /// At the largest text size the volume rocker and Mute stay reachable, in order, on screen,
+    /// and keep their semantic dispatch.
     @MainActor
     func testLargestDynamicTypeVolumeActionsRemainAlignedAndReachable() throws {
         let app = makeApplication(contentSizeCategory: "UICTContentSizeCategoryAccessibilityXXXL")
@@ -1026,8 +1027,8 @@ final class HafaRemoteUITests: XCTestCase {
         app.launch()
         XCTAssertTrue(app.staticTexts["currentDynamicTypeSize"].waitForExistence(timeout: 5))
         XCTAssertEqual(app.staticTexts["currentDynamicTypeSize"].label, "accessibility5")
-        var columnX: CGFloat?
-        for command in ["volumeDown", "mute", "volumeUp"] {
+        var previousMidX: CGFloat?
+        for command in ["volumeDown", "volumeUp", "mute"] {
             let button = app.buttons["remote-\(command)"]
             XCTAssertTrue(button.waitForExistence(timeout: 5))
             for _ in 0..<12 {
@@ -1058,11 +1059,10 @@ final class HafaRemoteUITests: XCTestCase {
             XCTAssertGreaterThanOrEqual(button.frame.height, 44)
             XCTAssertGreaterThanOrEqual(button.frame.minX, app.frame.minX)
             XCTAssertLessThanOrEqual(button.frame.maxX, app.frame.maxX)
-            if let columnX {
-                XCTAssertEqual(button.frame.midX, columnX, accuracy: 1)
-            } else {
-                columnX = button.frame.midX
+            if let previousMidX {
+                XCTAssertGreaterThan(button.frame.midX, previousMidX)
             }
+            previousMidX = button.frame.midX
             button.tap()
             let dispatched = expectation(
                 for: NSPredicate(format: "label == %@", command),
