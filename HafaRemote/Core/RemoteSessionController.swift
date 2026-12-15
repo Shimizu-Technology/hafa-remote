@@ -192,6 +192,7 @@ actor RemoteSessionController {
     /// A TV turned off from this app stays remembered without reconnecting now;
     /// the next foreground return tries it again so the remote is ready.
     private var poweredOffTarget: (addressText: String, target: TVConnectionTarget?)?
+    private var pendingPowerOff: PowerOffIntent?
     private var generation = UUID()
     private var reconnectAttempt = 0
 
@@ -225,6 +226,21 @@ actor RemoteSessionController {
     private var stateUpdateContinuations: [UUID: AsyncStream<RemoteSessionStateUpdate>.Continuation] = [:]
     private var stateContinuations: [UUID: AsyncStream<RemoteSessionState>.Continuation] = [:]
 
+    private struct PowerOffIntent {
+        let generation: UUID
+        var isWriting = false
+    }
+
+    private var powerOffWriteGeneration: UUID? {
+        pendingPowerOff?.isWriting == true ? pendingPowerOff?.generation : nil
+    }
+
+    private struct ObservationRefresh: Sendable {
+        let generation: UUID
+        let id: UUID?
+        let deviceKey: String
+    }
+
     init(
         driver: any RemoteSessionDriving,
         clock: any RemoteSessionClock = ContinuousRemoteSessionClock(),
@@ -238,6 +254,19 @@ actor RemoteSessionController {
         publishedStateRequestID = stateRequestID
         publishedStateGeneration = generation
         publishedStateProducedAt = .now
+    }
+
+    deinit {
+        peerCloseTask?.cancel()
+        peerProbeTask?.cancel()
+        observationPollTask?.cancel()
+        observationTask?.cancel()
+        healthScheduleTask?.cancel()
+        healthProbeTask?.cancel()
+        networkLossTask?.cancel()
+        reconnectTask?.cancel()
+        for continuation in stateContinuations.values { continuation.finish() }
+        for continuation in stateUpdateContinuations.values { continuation.finish() }
     }
 
     func states() -> AsyncStream<RemoteSessionState> {
@@ -266,7 +295,10 @@ actor RemoteSessionController {
 
     func ownsStateUpdate(_ update: RemoteSessionStateUpdate) -> Bool {
         guard update.requestID == stateRequestID, update.generation == generation else { return false }
-        if case .connected = update.state { return peerLiveness?.isClosed != true }
+        if case .connected = update.state {
+            guard case .connected = state else { return false }
+            return peerLiveness?.isClosed != true
+        }
         return true
     }
 
@@ -357,6 +389,14 @@ actor RemoteSessionController {
         _ command: RemoteCommand, expectedDeviceKey: String? = nil,
         activityStartedAt: ContinuousClock.Instant = .now
     ) async throws {
+        try await sendCommand(
+            command, expectedDeviceKey: expectedDeviceKey, activityStartedAt: activityStartedAt)
+    }
+
+    private func sendCommand(
+        _ command: RemoteCommand, expectedDeviceKey: String?, completesPowerOff: Bool = false,
+        activityStartedAt: ContinuousClock.Instant
+    ) async throws {
         let requestedGeneration = generation
         if let expectedDeviceKey {
             guard case .connected(let tv) = state, tv.stableDeviceKey == expectedDeviceKey else {
@@ -368,16 +408,20 @@ actor RemoteSessionController {
         {
             throw TVDriverError.unsupportedCommand
         }
-        try await performSend(recoverCancelledWrite: true, activityStartedAt: activityStartedAt) {
-            [weak self] in
+        try await performSend(
+            recoverCancelledWrite: true, completesPowerOff: completesPowerOff,
+            activityStartedAt: activityStartedAt
+        ) { [weak self] in
             guard let self else { throw CancellationError() }
             try await self.executeCommand(
-                command, expectedDeviceKey: expectedDeviceKey, generation: requestedGeneration)
+                command, expectedDeviceKey: expectedDeviceKey, completesPowerOff: completesPowerOff,
+                generation: requestedGeneration)
         }
     }
 
     private func executeCommand(
-        _ command: RemoteCommand, expectedDeviceKey: String?, generation requestedGeneration: UUID
+        _ command: RemoteCommand, expectedDeviceKey: String?, completesPowerOff: Bool,
+        generation requestedGeneration: UUID
     ) async throws {
         try Task.checkCancellation()
         guard generation == requestedGeneration, isForeground, case .connected(let tv) = state,
@@ -385,6 +429,11 @@ actor RemoteSessionController {
         else { throw CancellationError() }
         guard tv.capabilities.contains(command.requiredCapability) else {
             throw TVDriverError.unsupportedCommand
+        }
+        if completesPowerOff {
+            guard peerLiveness?.isClosed != true else { throw RemoteSessionControllerError.notConnected }
+            // Earlier commands retain immediate recovery while this request waits in the FIFO.
+            pendingPowerOff?.isWriting = true
         }
         try await driver.send(command)
     }
@@ -454,25 +503,35 @@ actor RemoteSessionController {
 
     /// Refreshes optional power evidence after an explicit action without claiming success.
     func refreshObservation() async {
-        guard case .connected(let television) = state, peerLiveness?.isClosed != true else { return }
-        let requestedGeneration = generation
+        guard let refresh = beginObservationRefresh(generation: generation) else { return }
+        let observation = await Self.readObservation(driver: driver, clock: clock, refresh: refresh)
+        finishObservationRefresh(observation, refresh: refresh)
+    }
+
+    private func beginObservationRefresh(generation requestedGeneration: UUID) -> ObservationRefresh? {
+        guard generation == requestedGeneration, !Task.isCancelled else { return nil }
+        guard case .connected(let television) = state, peerLiveness?.isClosed != true else { return nil }
         let refreshID = peerLiveness.map { _ in UUID() }
         if let refreshID { observationRefreshID = refreshID }
-        let driver = driver
-        let clock = clock
+        return ObservationRefresh(
+            generation: requestedGeneration, id: refreshID, deviceKey: television.stableDeviceKey)
+    }
+
+    private static func readObservation(
+        driver: any RemoteSessionDriving, clock: any RemoteSessionClock, refresh: ObservationRefresh
+    ) async -> TVSessionObservation? {
         do {
-            let observation = try await RemoteSessionTimeout.run(
-                operation: .healthCheck, timeout: Self.observationTimeout, clock: clock
+            return try await RemoteSessionTimeout.run(
+                operation: .healthCheck, timeout: observationTimeout, clock: clock
             ) { try await driver.sessionObservation() }
-            guard !Task.isCancelled, refreshID == nil || observationRefreshID == refreshID else { return }
-            if let observation { applyObservation(observation, generation: requestedGeneration) }
         } catch {
-            guard !Task.isCancelled, refreshID == nil || observationRefreshID == refreshID else { return }
-            applyObservation(
-                TVSessionObservation(stableDeviceKey: television.stableDeviceKey, powerState: .unknown),
-                generation: requestedGeneration
-            )
+            return TVSessionObservation(stableDeviceKey: refresh.deviceKey, powerState: .unknown)
         }
+    }
+
+    private func finishObservationRefresh(_ observation: TVSessionObservation?, refresh: ObservationRefresh) {
+        guard !Task.isCancelled, refresh.id == nil || observationRefreshID == refresh.id else { return }
+        if let observation { applyObservation(observation, generation: refresh.generation) }
     }
 
     func submitPairingCode(_ code: String) async throws {
@@ -483,6 +542,7 @@ actor RemoteSessionController {
         optionalFeature: Bool = false,
         isConvenienceRequest: Bool = false,
         recoverCancelledWrite: Bool = false,
+        completesPowerOff: Bool = false,
         timeout requestedTimeout: Duration? = nil,
         activityStartedAt: ContinuousClock.Instant = .now,
         _ operation: @escaping @Sendable () async throws -> Void
@@ -533,7 +593,8 @@ actor RemoteSessionController {
         do {
             try result.get()
             commandTasks[commandID] = nil
-            try Task.checkCancellation()
+            // A completed power-off write still needs to commit its shutdown intent.
+            if !completesPowerOff { try Task.checkCancellation() }
             if generation == commandGeneration, case .connected = state, peerLiveness == nil {
                 consecutiveHealthFailures = 0
             }
@@ -554,6 +615,13 @@ actor RemoteSessionController {
                     || error as? TVDriverError == .unsupportedTextInput
             {
                 // A local capability rejection says nothing about transport health.
+                throw error
+            }
+            if generation == commandGeneration, powerOffWriteGeneration == commandGeneration,
+                peerLiveness?.isClosed == true
+            {
+                // The power-off write owns the outcome of this close until its result is known.
+                if wasCancelled { throw CancellationError() }
                 throw error
             }
             if wasCancelled, cancellationClosesTransport, execution.hasBegun, generation == commandGeneration,
@@ -606,8 +674,23 @@ actor RemoteSessionController {
         async throws -> Bool
     {
         let ownerGeneration = generation
-        try await send(.powerOff, expectedDeviceKey: expectedDeviceKey, activityStartedAt: activityStartedAt)
-        try Task.checkCancellation()
+        guard case .connected(let tv) = state, tv.stableDeviceKey == expectedDeviceKey else {
+            throw TVConvenienceError.wrongTV
+        }
+        guard pendingPowerOff?.generation != ownerGeneration else { throw CancellationError() }
+        pendingPowerOff = PowerOffIntent(generation: ownerGeneration)
+        do {
+            try await sendCommand(
+                .powerOff, expectedDeviceKey: expectedDeviceKey, completesPowerOff: true,
+                activityStartedAt: activityStartedAt)
+        } catch {
+            if pendingPowerOff?.generation == ownerGeneration { pendingPowerOff = nil }
+            if let peerLiveness, peerLiveness.isClosed {
+                confirmPeerLoss(socketGeneration: peerLiveness.generation, sessionGeneration: ownerGeneration)
+            }
+            throw error
+        }
+        if pendingPowerOff?.generation == ownerGeneration { pendingPowerOff = nil }
         guard generation == ownerGeneration, case .connected(let television) = state,
             television.stableDeviceKey == expectedDeviceKey
         else { throw CancellationError() }
@@ -1004,17 +1087,24 @@ actor RemoteSessionController {
             connectionTask = nil
             connectionID = nil
             if isReconnect { reconnectTask = nil }
-            reconnectAttempt = 0
-            consecutiveHealthFailures = 0
             // A successful first pairing turns a candidate into a remembered,
             // authenticated identity before any automatic reconnect can occur.
             self.connectionTarget = tv.connectionTarget
-            peerLiveness = liveness
-            if let liveness, liveness.isClosed {
-                confirmPeerLoss(socketGeneration: liveness.generation, sessionGeneration: requestedGeneration)
-                return
+            if let liveness {
+                guard
+                    liveness.withOpenPeer({
+                        peerLiveness = liveness
+                        transition(to: .connected(tv), activityStartedAt: activityStartedAt)
+                    })
+                else {
+                    recoverFromPeerLoss()
+                    return
+                }
+            } else {
+                transition(to: .connected(tv), activityStartedAt: activityStartedAt)
             }
-            transition(to: .connected(tv), activityStartedAt: activityStartedAt)
+            reconnectAttempt = 0
+            consecutiveHealthFailures = 0
             startObservations(generation: requestedGeneration)
             if let liveness {
                 monitorPeer(liveness, sessionGeneration: requestedGeneration)
@@ -1032,8 +1122,7 @@ actor RemoteSessionController {
                 return
             }
             handleConnectionFailure(
-                error, generation: requestedGeneration, isReconnect: isReconnect,
-                activityStartedAt: activityStartedAt)
+                error, generation: requestedGeneration, activityStartedAt: activityStartedAt)
         }
     }
 
@@ -1047,7 +1136,7 @@ actor RemoteSessionController {
     }
 
     private func handleConnectionFailure(
-        _ error: Error, generation requestedGeneration: UUID, isReconnect: Bool,
+        _ error: Error, generation requestedGeneration: UUID,
         activityStartedAt: ContinuousClock.Instant
     ) {
         if let repair = error as? SamsungPairingRepairError {
@@ -1064,10 +1153,12 @@ actor RemoteSessionController {
                 activityStartedAt: activityStartedAt, samsungRepairTarget: retryTarget)
             return
         }
-        if isReconnect, error as? SamsungPairingCoordinatorError == .pairingInProgress {
+        if error as? SamsungPairingCoordinatorError == .pairingInProgress {
             // Cancellation can return before the previous attempt finishes credential cleanup.
-            transition(to: .offline, activityStartedAt: activityStartedAt)
             scheduleReconnect(generation: requestedGeneration, activityStartedAt: activityStartedAt)
+            if reconnectTask == nil {
+                transition(to: .failed(.timedOut(.connect)), activityStartedAt: activityStartedAt)
+            }
             return
         }
         if let timeoutError = error as? RemoteSessionControllerError {
@@ -1258,8 +1349,6 @@ actor RemoteSessionController {
         self.networkLossTask = nil
         networkLossTask?.cancel()
 
-        consecutiveHealthFailures = 0
-
         reconnectTask?.cancel()
         reconnectTask = nil
 
@@ -1296,24 +1385,24 @@ actor RemoteSessionController {
         let socketGeneration = liveness.generation
         peerCloseTask = Task { [weak self] in
             for await _ in liveness.closeEvents {
-                guard !Task.isCancelled else { return }
-                await self?.confirmPeerLoss(
+                guard !Task.isCancelled, let self else { return }
+                await self.confirmPeerLoss(
                     socketGeneration: socketGeneration, sessionGeneration: sessionGeneration)
             }
         }
         guard let interval = configuration.healthCheckInterval else { return }
         let clock = clock
-        peerProbeTask = Task {
+        peerProbeTask = Task { [weak self] in
             var lastResponse = liveness.lastPeerResponse
             var delay = interval
             while !Task.isCancelled, !liveness.isClosed {
                 do { try await clock.sleep(for: delay) } catch { return }
-                guard !Task.isCancelled, !liveness.isClosed else { return }
+                guard !Task.isCancelled, !liveness.isClosed, self != nil else { return }
 
                 let latestResponse = liveness.lastPeerResponse
-                if latestResponse != lastResponse {
+                if latestResponse.sequence != lastResponse.sequence {
                     lastResponse = latestResponse
-                    delay = interval - latestResponse.duration(to: .now)
+                    delay = interval - latestResponse.receivedAt.duration(to: .now)
                     if delay > .zero { continue }
                 }
 
@@ -1323,31 +1412,39 @@ actor RemoteSessionController {
                     ) { try await liveness.checkConnection() }
                 } catch {
                     guard !Task.isCancelled else { return }
-                    if liveness.expire(ifLastResponse: latestResponse) { return }
+                    if liveness.expire(ifResponseSequence: latestResponse.sequence) { return }
                 }
                 lastResponse = liveness.lastPeerResponse
                 delay = interval
             }
         }
+        let driver = driver
         observationPollTask = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await clock.sleep(for: interval) } catch { return }
-                guard !Task.isCancelled, !liveness.isClosed, let self else { return }
-                await self.refreshObservation(generation: sessionGeneration)
+                guard let refresh = await self?.beginObservationRefresh(generation: sessionGeneration) else {
+                    return
+                }
+                let observation = await Self.readObservation(driver: driver, clock: clock, refresh: refresh)
+                await self?.finishObservationRefresh(observation, refresh: refresh)
             }
         }
     }
 
-    private func refreshObservation(generation requestedGeneration: UUID) async {
-        guard generation == requestedGeneration, !Task.isCancelled else { return }
-        await refreshObservation()
-    }
-
     private func confirmPeerLoss(socketGeneration: UUID, sessionGeneration: UUID) {
-        guard generation == sessionGeneration, peerLiveness?.generation == socketGeneration, isForeground
+        guard generation == sessionGeneration, peerLiveness?.generation == socketGeneration, isForeground,
+            case .connected = state
         else {
             return
         }
+        if powerOffWriteGeneration == sessionGeneration {
+            cancelPeerMonitoringTasks()
+            return
+        }
+        recoverFromPeerLoss()
+    }
+
+    private func recoverFromPeerLoss() {
         let activityStartedAt = ContinuousClock.now
         let reconnectGeneration = UUID()
         generation = reconnectGeneration
@@ -1359,6 +1456,10 @@ actor RemoteSessionController {
 
     private func stopPeerMonitoring() {
         peerLiveness = nil
+        cancelPeerMonitoringTasks()
+    }
+
+    private func cancelPeerMonitoringTasks() {
         peerCloseTask?.cancel()
         peerCloseTask = nil
         peerProbeTask?.cancel()
@@ -1588,16 +1689,19 @@ actor RemoteSessionController {
     }
 
     /// Starts transport teardown without making a queued foreground event wait for it.
-    private func beginDriverTeardownIfNeeded(after drain: @escaping @Sendable () async -> Void = {}) {
+    private func beginDriverTeardownIfNeeded(after drain: (@Sendable () async -> Void)? = nil) {
         stopPeerMonitoring()
         observationTask?.cancel()
         observationTask = nil
-        guard driverTeardownTask == nil else { return }
+        let previousTeardown = driverTeardownTask
+        guard previousTeardown == nil || drain != nil else { return }
 
         let driver = driver
         let teardownID = UUID()
         let task = Task {
-            await drain()
+            // A superseding lifecycle edge can contribute work even while a close is pending.
+            await previousTeardown?.value
+            await drain?()
             await driver.disconnect()
         }
         driverTeardownID = teardownID
@@ -1609,37 +1713,30 @@ actor RemoteSessionController {
     }
 
     private func waitForDriverTeardownWithinLimit() async -> Bool {
-        guard let driverTeardownTask, let driverTeardownID else { return true }
-        return await waitForDriverTeardownWithinLimit(
-            task: driverTeardownTask,
-            id: driverTeardownID
-        )
-    }
-
-    private func waitForDriverTeardownWithinLimit(
-        task: Task<Void, Never>,
-        id: UUID
-    ) async -> Bool {
         let requestedGeneration = generation
         let clock = clock
         let timeout = configuration.disconnectTimeout
-        do {
-            try await RemoteSessionTimeout.run(
-                operation: .disconnect,
-                timeout: timeout,
-                clock: clock
-            ) {
-                await task.value
+        while let task = driverTeardownTask, let id = driverTeardownID {
+            do {
+                try await RemoteSessionTimeout.run(
+                    operation: .disconnect,
+                    timeout: timeout,
+                    clock: clock
+                ) {
+                    await task.value
+                }
+                finishDriverTeardown(id: id)
+            } catch is CancellationError {
+                // A superseded waiter does not own the shared teardown.
+                return false
+            } catch {
+                if generation == requestedGeneration, driverTeardownID == id, !Task.isCancelled {
+                    task.cancel()
+                }
+                return false
             }
-            finishDriverTeardown(id: id)
-            return true
-        } catch is CancellationError {
-            // A superseded waiter does not own the shared teardown.
-            return false
-        } catch {
-            if generation == requestedGeneration, driverTeardownID == id, !Task.isCancelled { task.cancel() }
-            return false
         }
+        return true
     }
 
     private func finishDriverTeardown(id: UUID) {
@@ -1665,6 +1762,16 @@ actor RemoteSessionController {
                 || publishedStateGeneration != generation || publishedActivityStartedAt != activityStartedAt
                 || failedSamsungPairingTarget != samsungRepairTarget
         else { return }
+        if case .connected = state {
+            switch newState {
+            case .connected:
+                break
+            default:
+                stopPeerMonitoring()
+                observationTask?.cancel()
+                observationTask = nil
+            }
+        }
         state = newState
         failedSamsungPairingTarget = samsungRepairTarget
         publishedStateRequestID = stateRequestID

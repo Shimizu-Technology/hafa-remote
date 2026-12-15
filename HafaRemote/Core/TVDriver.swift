@@ -173,13 +173,18 @@ struct TVSessionObservation: Equatable, Sendable {
 /// Shared by one authenticated socket and the controller that observes it.
 /// A terminal event is buffered even if the socket closes before subscription.
 final class TVPeerLiveness: @unchecked Sendable {
+    struct Response: Sendable {
+        let sequence: UInt64
+        let receivedAt: ContinuousClock.Instant
+    }
+
     let generation = UUID()
     let closeEvents: AsyncStream<Void>
     private let continuation: AsyncStream<Void>.Continuation
     private let probe: @Sendable (UUID) async throws -> Void
     private let lock = NSLock()
     private var closed = false
-    private var lastResponse: ContinuousClock.Instant = .now
+    private var lastResponse = Response(sequence: 0, receivedAt: .now)
 
     init(probe: @escaping @Sendable (UUID) async throws -> Void) {
         self.probe = probe
@@ -187,7 +192,16 @@ final class TVPeerLiveness: @unchecked Sendable {
     }
 
     var isClosed: Bool { lock.withLock { closed } }
-    var lastPeerResponse: ContinuousClock.Instant { lock.withLock { lastResponse } }
+    var lastPeerResponse: Response { lock.withLock { lastResponse } }
+
+    /// Linearizes publishing a newly connected session with terminal socket events.
+    func withOpenPeer(_ work: () -> Void) -> Bool {
+        lock.withLock {
+            guard !closed else { return false }
+            work()
+            return true
+        }
+    }
 
     func checkConnection() async throws {
         try Task.checkCancellation()
@@ -201,22 +215,24 @@ final class TVPeerLiveness: @unchecked Sendable {
     func recordResponse() {
         lock.withLock {
             guard !closed else { return }
-            lastResponse = .now
+            lastResponse = Response(sequence: lastResponse.sequence + 1, receivedAt: .now)
         }
     }
 
     func close() {
-        _ = close(ifLastResponse: nil)
+        _ = close(ifResponseSequence: nil)
     }
 
     /// Commit the timeout only if a peer response has not won the race.
-    func expire(ifLastResponse expectedResponse: ContinuousClock.Instant) -> Bool {
-        close(ifLastResponse: expectedResponse)
+    func expire(ifResponseSequence expectedSequence: UInt64) -> Bool {
+        close(ifResponseSequence: expectedSequence)
     }
 
-    private func close(ifLastResponse expectedResponse: ContinuousClock.Instant?) -> Bool {
+    private func close(ifResponseSequence expectedSequence: UInt64?) -> Bool {
         let didClose = lock.withLock {
-            guard !closed, expectedResponse == nil || expectedResponse == lastResponse else { return false }
+            guard !closed, expectedSequence == nil || expectedSequence == lastResponse.sequence else {
+                return false
+            }
             closed = true
             return true
         }

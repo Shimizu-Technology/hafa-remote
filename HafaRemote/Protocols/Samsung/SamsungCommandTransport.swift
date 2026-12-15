@@ -74,9 +74,7 @@ actor SamsungCommandTransport: SamsungTransporting {
             let createdSocket = createdSession.webSocketTask(with: endpoint)
             attemptSession = createdSession
             attemptSocket = createdSocket
-            session = createdSession
-            webSocket = createdSocket
-            self.liveness = liveness
+            installSocket(createdSocket, in: createdSession, liveness: liveness)
             createdSocket.maximumMessageSize = 1_048_576
             createdSocket.resume()
 
@@ -128,6 +126,12 @@ actor SamsungCommandTransport: SamsungTransporting {
             }
             throw SamsungConnectionError.unavailable
         }
+    }
+
+    func installSocket(_ socket: URLSessionWebSocketTask, in session: URLSession, liveness: TVPeerLiveness) {
+        self.session = session
+        webSocket = socket
+        self.liveness = liveness
     }
 
     func convenience(_ request: TVConvenienceRequest) async throws -> TVConvenienceResponse {
@@ -254,7 +258,7 @@ actor SamsungCommandTransport: SamsungTransporting {
         try await liveness.checkConnection()
     }
 
-    private func checkConnection(generation: UUID) async throws {
+    func checkConnection(generation: UUID) async throws {
         guard let webSocket, let liveness, liveness.generation == generation else {
             throw SamsungConnectionError.notConnected
         }
