@@ -79,6 +79,16 @@ struct HafaRemoteApp: App {
                             backend: TVDiscoveryFixtureBackend(fixture: .resolutionFailureThenTelevision)
                         )
                     )
+                } else if ProcessInfo.processInfo.arguments.contains("-ui-testing-discovery-address-reuse") {
+                    HomeView(
+                        session: RemoteSessionStore(
+                            controller: RemoteSessionController(
+                                driver: DiscoveryAddressReuseUIFixtureDriver())
+                        ),
+                        discovery: TVDiscoveryStore(
+                            backend: TVDiscoveryFixtureBackend(fixture: .televisionAfterAddressChange)
+                        )
+                    )
                 } else if ProcessInfo.processInfo.arguments.contains("-ui-testing-discovery-result") {
                     HomeView(
                         discovery: TVDiscoveryStore(
@@ -138,6 +148,24 @@ struct HafaRemoteApp: App {
 }
 
 #if DEBUG && !HAFA_PUBLIC_BUILD
+    private actor DiscoveryAddressReuseUIFixtureDriver: RemoteSessionDriving {
+        func connect(
+            addressText: String,
+            onWaitingForApproval: @escaping @Sendable @MainActor () async -> Void
+        ) async throws -> ConnectedTV {
+            ConnectedTV(
+                reportedDeviceID: addressText == "192.0.2.20"
+                    ? "synthetic-replacement-tv" : "synthetic-samsung-id",
+                address: try PrivateIPv4Address(documentationAddressForTesting: addressText),
+                modelName: "Synthetic Model", firmwareVersion: nil
+            )
+        }
+
+        func send(_ command: RemoteCommand) async throws {}
+        func forget(addressText: String) async throws {}
+        func disconnect() async {}
+    }
+
     /// Exercises actual setup association and error projection with no network or Keychain.
     private struct SavedSonyAssociationUITestHarness: View {
         enum Mode { case unique, colliding, fresh }

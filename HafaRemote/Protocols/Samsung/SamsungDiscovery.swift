@@ -7,6 +7,8 @@ struct DiscoveredTV: Identifiable, Equatable, Sendable,
 {
     let brand: TVBrand
     let reportedIdentifier: String
+    /// Stable ID obtained from the Samsung device-information endpoint.
+    let verifiedDeviceID: String?
     let displayName: String
     let modelName: String
     let address: PrivateIPv4Address
@@ -18,10 +20,12 @@ struct DiscoveredTV: Identifiable, Equatable, Sendable,
         displayName: String,
         modelName: String,
         address: PrivateIPv4Address,
-        controlPort: UInt16? = nil
+        controlPort: UInt16? = nil,
+        verifiedDeviceID: String? = nil
     ) {
         self.brand = brand
         self.reportedIdentifier = reportedIdentifier
+        self.verifiedDeviceID = verifiedDeviceID
         self.displayName = displayName
         self.modelName = modelName
         self.address = address
@@ -33,12 +37,23 @@ struct DiscoveredTV: Identifiable, Equatable, Sendable,
     var connectionTarget: TVConnectionTarget {
         TVConnectionTarget(
             brand: brand,
-            reportedDeviceID: reportedIdentifier,
+            reportedDeviceID: verifiedDeviceID ?? reportedIdentifier,
             address: address,
             controlPort: controlPort,
             suggestedDisplayName: displayName,
-            discoveryIdentifier: reportedIdentifier
+            discoveryIdentifier: reportedIdentifier,
+            expectedDiscoveredDeviceID: verifiedDeviceID
         )
+    }
+
+    fileprivate func matchesDiscoveryKey(_ key: String, expectedSavedDeviceID: String?) -> Bool {
+        if let verifiedDeviceID {
+            guard expectedSavedDeviceID == nil || expectedSavedDeviceID == verifiedDeviceID else {
+                return false
+            }
+            if key == "\(brand.rawValue):\(verifiedDeviceID)" { return true }
+        }
+        return id == key
     }
 
     var description: String { "DiscoveredTV(redacted)" }
@@ -95,6 +110,7 @@ protocol TVDiscoveryBackend: AnyObject {
 final class TVDiscoveryStore {
     private struct IdentityWaiter {
         let stableDeviceKey: String
+        let expectedSavedDeviceID: String?
         let continuation: CheckedContinuation<TVConnectionTarget?, Never>
     }
 
@@ -165,12 +181,17 @@ final class TVDiscoveryStore {
     }
 
     /// Finds a previously saved TV by stable brand-scoped identity, regardless of its current IP.
-    func findDevice(stableDeviceKey: String) async -> TVConnectionTarget? {
+    func findDevice(stableDeviceKey: String, expectedSavedDeviceID: String? = nil) async
+        -> TVConnectionTarget?
+    {
         // A remembered endpoint is only a cache. Every recovery attempt needs a
         // new scan so a second DHCP move cannot reuse the previous result.
         start()
+        let match = televisions.first {
+            $0.matchesDiscoveryKey(stableDeviceKey, expectedSavedDeviceID: expectedSavedDeviceID)
+        }
         guard isSearching else {
-            return televisions.first(where: { $0.id == stableDeviceKey })?.connectionTarget
+            return match?.connectionTarget
         }
 
         let waiterID = UUID()
@@ -178,11 +199,12 @@ final class TVDiscoveryStore {
             await withCheckedContinuation { continuation in
                 if Task.isCancelled {
                     continuation.resume(returning: nil)
-                } else if let match = televisions.first(where: { $0.id == stableDeviceKey }) {
+                } else if let match {
                     continuation.resume(returning: match.connectionTarget)
                 } else {
                     identityWaiters[waiterID] = IdentityWaiter(
                         stableDeviceKey: stableDeviceKey,
+                        expectedSavedDeviceID: expectedSavedDeviceID,
                         continuation: continuation
                     )
                 }
@@ -217,6 +239,14 @@ final class TVDiscoveryStore {
             guard TVDistributionPolicy.current.permits(television.brand) else { return }
             recordProgress(TVDiscoveryProgress(brand: television.brand, stage: .candidateReady))
             guard scanGeneration == generation else { return }
+            let identityIndex = televisions.firstIndex(where: { $0.id == television.id })
+            if let identityIndex,
+                let listedDeviceID = televisions[identityIndex].verifiedDeviceID,
+                listedDeviceID != television.verifiedDeviceID
+            {
+                // Keep the listed TV's identity if its advertisement is seen again after address reuse.
+                return
+            }
             if var endpointIndex = televisions.firstIndex(where: {
                 $0.brand == television.brand && $0.address == television.address
                     && $0.controlPort == television.controlPort
@@ -224,15 +254,16 @@ final class TVDiscoveryStore {
                 if televisions[endpointIndex].id == television.id {
                     televisions[endpointIndex] = television
                 } else {
-                    if let identityIndex = televisions.firstIndex(where: { $0.id == television.id }) {
+                    if let identityIndex {
                         televisions.remove(at: identityIndex)
                         if identityIndex < endpointIndex {
                             endpointIndex -= 1
                         }
                     }
                     let existing = televisions[endpointIndex]
-                    if Self.displayNameScore(television.displayName)
-                        > Self.displayNameScore(existing.displayName)
+                    if existing.verifiedDeviceID == television.verifiedDeviceID,
+                        Self.displayNameScore(television.displayName)
+                            > Self.displayNameScore(existing.displayName)
                     {
                         televisions[endpointIndex] = DiscoveredTV(
                             brand: existing.brand,
@@ -240,11 +271,12 @@ final class TVDiscoveryStore {
                             displayName: television.displayName,
                             modelName: existing.modelName,
                             address: existing.address,
-                            controlPort: existing.controlPort
+                            controlPort: existing.controlPort,
+                            verifiedDeviceID: existing.verifiedDeviceID
                         )
                     }
                 }
-            } else if let identityIndex = televisions.firstIndex(where: { $0.id == television.id }) {
+            } else if let identityIndex {
                 televisions[identityIndex] = television
             } else {
                 televisions.append(television)
@@ -340,7 +372,9 @@ final class TVDiscoveryStore {
 
     private func resolveIdentityWaiters(with television: DiscoveredTV) {
         let matches = identityWaiters.filter {
-            $0.value.stableDeviceKey == television.id
+            television.matchesDiscoveryKey(
+                $0.value.stableDeviceKey, expectedSavedDeviceID: $0.value.expectedSavedDeviceID
+            )
         }
         for (id, waiter) in matches {
             identityWaiters[id] = nil
@@ -512,7 +546,8 @@ final class SamsungBonjourDiscoveryBackend: NSObject, TVDiscoveryBackend {
                             reportedIdentifier: metadata.reportedIdentifier,
                             displayName: metadata.displayName,
                             modelName: deviceInfo.modelName,
-                            address: address
+                            address: address,
+                            verifiedDeviceID: deviceInfo.reportedDeviceID
                         )
                     )
                 )
@@ -602,6 +637,7 @@ extension SamsungBonjourDiscoveryBackend: NetServiceDelegate {
     final class TVDiscoveryFixtureBackend: TVDiscoveryBackend {
         enum Fixture {
             case television
+            case televisionAfterAddressChange
             case sonyTelevision
             case vizioTelevision
             case noResults
@@ -624,6 +660,10 @@ extension SamsungBonjourDiscoveryBackend: NetServiceDelegate {
             switch fixture {
             case .television:
                 publishTelevision(brand: .samsung, to: eventHandler)
+            case .televisionAfterAddressChange:
+                publishTelevision(
+                    brand: .samsung, addressText: startCount == 1 ? "192.0.2.20" : "192.0.2.21",
+                    to: eventHandler)
             case .sonyTelevision:
                 publishTelevision(brand: .sony, to: eventHandler)
             case .vizioTelevision:
@@ -656,9 +696,10 @@ extension SamsungBonjourDiscoveryBackend: NetServiceDelegate {
 
         private func publishTelevision(
             brand: TVBrand,
+            addressText: String = "192.0.2.20",
             to eventHandler: @escaping @MainActor @Sendable (TVDiscoveryBackendEvent) -> Void
         ) {
-            guard let address = try? PrivateIPv4Address(documentationAddressForTesting: "192.0.2.20") else {
+            guard let address = try? PrivateIPv4Address(documentationAddressForTesting: addressText) else {
                 eventHandler(.failed)
                 return
             }
@@ -683,7 +724,8 @@ extension SamsungBonjourDiscoveryBackend: NetServiceDelegate {
                         displayName: "Living Room TV",
                         modelName: modelName,
                         address: address,
-                        controlPort: controlPort
+                        controlPort: controlPort,
+                        verifiedDeviceID: brand == .samsung ? "synthetic-samsung-id" : nil
                     )
                 )
             )

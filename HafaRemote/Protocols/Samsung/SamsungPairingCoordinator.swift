@@ -87,7 +87,7 @@ actor SamsungPairingCoordinator: SamsungPairingCoordinating {
     ) async throws -> ConnectedTV {
         try await pair(
             address: try PrivateIPv4Address(addressText.trimmingCharacters(in: .whitespacesAndNewlines)),
-            expectedSavedDeviceID: nil,
+            target: nil,
             onWaitingForApproval: onWaitingForApproval
         )
     }
@@ -99,14 +99,14 @@ actor SamsungPairingCoordinator: SamsungPairingCoordinating {
         guard target.brand == .samsung else { throw TVDriverError.savedDeviceIdentityMismatch }
         return try await pair(
             address: target.address,
-            expectedSavedDeviceID: target.expectedSavedDeviceID,
+            target: target,
             onWaitingForApproval: onWaitingForApproval
         )
     }
 
     private func pair(
         address: PrivateIPv4Address,
-        expectedSavedDeviceID: String?,
+        target: TVConnectionTarget?,
         onWaitingForApproval: @escaping @Sendable @MainActor () async -> Void
     ) async throws -> ConnectedTV {
         guard activeAttemptID == nil else {
@@ -133,14 +133,9 @@ actor SamsungPairingCoordinator: SamsungPairingCoordinating {
                 attemptedAddress = address
                 let deviceInfo = try await deviceInfoProvider.fetchDeviceInfo(at: address)
                 try Task.checkCancellation()
+                try target?.validateReportedIdentity(deviceInfo.reportedDeviceID)
                 guard deviceInfo.supportsTokenAuthentication else {
                     throw SamsungPairingCoordinatorError.unsupportedTokenAuthentication
-                }
-                guard
-                    expectedSavedDeviceID == nil
-                        || expectedSavedDeviceID == deviceInfo.reportedDeviceID
-                else {
-                    throw TVDriverError.savedDeviceIdentityMismatch
                 }
                 let identity = try SamsungPairingCredentialIdentity(
                     reportedDeviceID: deviceInfo.reportedDeviceID

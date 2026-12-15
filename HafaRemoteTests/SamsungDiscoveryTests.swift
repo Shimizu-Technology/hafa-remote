@@ -21,6 +21,73 @@ struct SamsungDiscoveryTests {
         #expect(metadata.advertisedModelName == "Samsung Q70A")
     }
 
+    @MainActor
+    @Test("Discovery keeps verified identity when merging names and rejects names from a different TV")
+    func deduplicatesNamesWithoutMixingVerifiedIdentities() throws {
+        let address = try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.39")
+        let original = DiscoveredTV(
+            reportedIdentifier: "synthetic-first-alias", displayName: "TV", modelName: "Synthetic Model",
+            address: address, verifiedDeviceID: "synthetic-first-id"
+        )
+        let anotherName = DiscoveredTV(
+            reportedIdentifier: "synthetic-second-alias", displayName: "Den", modelName: "Synthetic Model",
+            address: address, verifiedDeviceID: "synthetic-first-id"
+        )
+        let replacement = DiscoveredTV(
+            reportedIdentifier: "synthetic-other-alias", displayName: "Family Room TV",
+            modelName: "Synthetic Model",
+            address: address, verifiedDeviceID: "synthetic-other-id"
+        )
+        let reusedAlias = DiscoveredTV(
+            reportedIdentifier: original.reportedIdentifier, displayName: original.displayName,
+            modelName: original.modelName, address: address, verifiedDeviceID: replacement.verifiedDeviceID
+        )
+        let backend = DiscoveryBackendSpy(events: [
+            .found(original), .found(anotherName), .found(replacement), .found(reusedAlias), .finished,
+        ])
+        let store = TVDiscoveryStore(backend: backend)
+
+        store.start()
+
+        let target = try #require(store.televisions.first?.connectionTarget)
+        #expect(store.televisions.count == 1)
+        #expect(target.suggestedDisplayName == "Den")
+        #expect(target.discoveryIdentifier == original.reportedIdentifier)
+        #expect(target.expectedDiscoveredDeviceID == original.verifiedDeviceID)
+    }
+
+    @MainActor
+    @Test(
+        "An older manual pairing is found by verified identity even when a different TV advertises that alias"
+    )
+    func findsPreviouslyManualTVByVerifiedIdentity() async throws {
+        let savedIdentity = "synthetic-saved-manual-tv"
+        let other = DiscoveredTV(
+            reportedIdentifier: savedIdentity, displayName: "Synthetic Other TV",
+            modelName: "Synthetic Model",
+            address: try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.44"),
+            verifiedDeviceID: "synthetic-other-tv"
+        )
+        let moved = DiscoveredTV(
+            reportedIdentifier: "synthetic-saved-bonjour-alias", displayName: "Synthetic Saved TV",
+            modelName: "Synthetic Model",
+            address: try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.45"),
+            verifiedDeviceID: savedIdentity
+        )
+        let backend = ControllableDiscoveryBackend()
+        let store = TVDiscoveryStore(backend: backend)
+        let lookup = Task {
+            await store.findDevice(
+                stableDeviceKey: "samsung:\(savedIdentity)", expectedSavedDeviceID: savedIdentity)
+        }
+        await backend.waitUntilStarted()
+        backend.emit(.found(other))
+        backend.emit(.found(moved))
+        backend.emit(.finished)
+
+        #expect(await lookup.value == moved.connectionTarget)
+    }
+
     /// Discovery keeps a room-friendly name while merging endpoint advertisements.
     @Test("A discovery target carries its room-friendly TV name into pairing")
     func preservesDiscoveredDisplayName() throws {

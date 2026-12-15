@@ -1526,7 +1526,8 @@ final class SavedTVAddressRecoveryCoordinator {
                 guard !Task.isCancelled, canRecover() else { return }
                 var candidate = await discovery.findDevice(
                     stableDeviceKey: cachedTarget.discoveryIdentifier == nil
-                        ? stableDeviceKey : cachedTarget.discoveryDeviceKey
+                        ? stableDeviceKey : cachedTarget.discoveryDeviceKey,
+                    expectedSavedDeviceID: cachedTarget.expectedSavedDeviceID
                 )
                 guard !Task.isCancelled, self.operationID == operationID, canRecover() else { return }
                 if candidate == nil, cachedTarget.brand == .vizio, cachedTarget.discoveryIdentifier == nil {

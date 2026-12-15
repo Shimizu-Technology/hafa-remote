@@ -4,6 +4,75 @@ import Testing
 @testable import HafaRemote
 
 struct SamsungPairingCoordinatorTests {
+    @MainActor
+    @Test("Discovery refuses a replacement TV with saved credentials before any pairing side effect")
+    func rejectsAddressReuseAfterDiscovery() async throws {
+        let address = try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.40")
+        let candidate = DiscoveredTV(
+            reportedIdentifier: "synthetic-selected-alias", displayName: "Synthetic Selected TV",
+            modelName: "Synthetic Model", address: address, verifiedDeviceID: "synthetic-selected-tv"
+        )
+        let replacement = SavedTV(
+            reportedDeviceID: "synthetic-replacement-tv", displayName: "Synthetic Replacement TV",
+            modelName: "Synthetic Model", firmwareVersion: nil, lastKnownAddress: "192.0.2.41",
+            discoveryIdentifier: "synthetic-replacement-alias"
+        )
+        guard
+            case .newCandidate(let target) = SavedTVDiscoveryAssociation.resolve(
+                candidate, savedTVs: [replacement])
+        else {
+            Issue.record("The discovered TV has no saved record")
+            return
+        }
+        let replacementIdentity = try SamsungPairingCredentialIdentity(
+            reportedDeviceID: replacement.reportedDeviceID)
+        let credential = try SamsungPairingCredential(
+            token: "synthetic-replacement-token", certificateSHA256: Data(repeating: 8, count: 32)
+        )
+        let store = InMemorySamsungCredentialStore(seed: [replacementIdentity: credential])
+        let transport = StubSamsungTransport(issuedCredential: credential)
+        let approval = ApprovalRecorder()
+        let coordinator = SamsungPairingCoordinator(
+            deviceInfoProvider: StubSamsungDeviceInfoProvider(reportedDeviceID: replacement.reportedDeviceID),
+            credentialStore: store,
+            transport: transport
+        )
+
+        await #expect(throws: TVDriverError.savedDeviceIdentityMismatch) {
+            let connected = try await coordinator.connect(to: target) { approval.record() }
+            replacement.recordConnection(to: connected)
+        }
+
+        #expect(await store.lookups.isEmpty)
+        #expect(await store.writes.isEmpty)
+        #expect(await transport.connectCount == 0)
+        #expect(approval.count == 0)
+        #expect(replacement.discoveryIdentifier == "synthetic-replacement-alias")
+        #expect(replacement.lastKnownAddress == "192.0.2.41")
+
+        // Selecting through a saved alias must still satisfy the discovery expectation.
+        let savedAliasTarget = target.expectingSavedIdentity(replacement.reportedDeviceID)
+        await #expect(throws: TVDriverError.savedDeviceIdentityMismatch) {
+            try await coordinator.connect(to: savedAliasTarget) { approval.record() }
+        }
+        #expect(await store.lookups.isEmpty)
+        #expect(await store.writes.isEmpty)
+        #expect(await transport.connectCount == 0)
+        #expect(approval.count == 0)
+
+        // An explicit manual attempt at the address can still connect to its current TV.
+        let manualTarget = ManualTVTargetFactory.target(
+            address: address, brand: .samsung, savedTarget: target)
+        let connected = try await coordinator.connect(to: manualTarget) { approval.record() }
+        #expect(connected.reportedDeviceID == replacement.reportedDeviceID)
+        #expect(connected.discoveryIdentifier == nil)
+        #expect(await transport.presentedCredential == credential)
+        #expect(await transport.connectCount == 1)
+        #expect(await store.lookups == [replacementIdentity])
+        #expect(await store.writes == [replacementIdentity])
+        #expect(approval.count == 0)
+    }
+
     @Test("A remembered Samsung target refuses an already paired TV at its old address")
     func rejectsWrongSavedTargetBeforeUsingCredential() async throws {
         let address = try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.42")
@@ -41,31 +110,44 @@ struct SamsungPairingCoordinatorTests {
                 == otherCredential)
     }
 
-    @Test("A discovered Samsung TV keeps its advertised name and discovery identity after pairing")
-    func discoveredTargetKeepsAdvertisedMetadata() async throws {
+    @MainActor
+    @Test(
+        "Matching discovery pairs a new TV or reuses the original manual credential",
+        arguments: [false, true])
+    func discoveredTargetKeepsAdvertisedMetadata(wasManuallyPaired: Bool) async throws {
+        let identity = try SamsungPairingCredentialIdentity(reportedDeviceID: "synthetic-device-id")
         let issuedCredential = try SamsungPairingCredential(
             token: "synthetic-token",
             certificateSHA256: Data(repeating: 9, count: 32)
         )
+        let store = InMemorySamsungCredentialStore(
+            seed: wasManuallyPaired ? [identity: issuedCredential] : [:])
+        let transport = StubSamsungTransport(issuedCredential: issuedCredential)
+        let approval = ApprovalRecorder()
         let coordinator = SamsungPairingCoordinator(
             deviceInfoProvider: StubSamsungDeviceInfoProvider(),
-            credentialStore: InMemorySamsungCredentialStore(),
-            transport: StubSamsungTransport(issuedCredential: issuedCredential)
+            credentialStore: store,
+            transport: transport
         )
-        let target = TVConnectionTarget(
-            brand: .samsung,
-            reportedDeviceID: "synthetic-advertisement",
-            address: try PrivateIPv4Address("192.168.10.20"),
-            controlPort: 8002,
-            suggestedDisplayName: "Synthetic Den TV",
-            discoveryIdentifier: "synthetic-advertisement"
-        )
+        let target = DiscoveredTV(
+            reportedIdentifier: "synthetic-advertisement",
+            displayName: "Synthetic Den TV",
+            modelName: "Synthetic Model",
+            address: try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.43"),
+            verifiedDeviceID: identity.reportedDeviceID
+        ).connectionTarget
 
-        let tv = try await coordinator.connect(to: target) {}
+        let tv = try await coordinator.connect(
+            to: target.expectingSavedIdentity(wasManuallyPaired ? identity.reportedDeviceID : nil)
+        ) { approval.record() }
 
         #expect(tv.displayName == "Synthetic Den TV")
         #expect(tv.discoveryIdentifier == "synthetic-advertisement")
-        #expect(tv.reportedDeviceID == "synthetic-device-id")
+        #expect(tv.reportedDeviceID == identity.reportedDeviceID)
+        #expect(await store.lookups == [identity])
+        #expect(await store.writes == [identity])
+        #expect(await transport.presentedCredential == (wasManuallyPaired ? issuedCredential : nil))
+        #expect(approval.count == (wasManuallyPaired ? 0 : 1))
     }
 
     @Test("The select convenience forwards one semantic select command")
@@ -786,8 +868,14 @@ private struct OfflineSamsungDeviceInfoProvider: SamsungDeviceInfoProviding {
 }
 
 private actor InMemorySamsungCredentialStore: SamsungPairingCredentialStoring {
-    private var values: [SamsungPairingCredentialIdentity: SamsungPairingCredential] = [:]
+    private var values: [SamsungPairingCredentialIdentity: SamsungPairingCredential]
     private var legacyValues: [PrivateIPv4Address: SamsungPairingCredential] = [:]
+    private(set) var lookups: [SamsungPairingCredentialIdentity] = []
+    private(set) var writes: [SamsungPairingCredentialIdentity] = []
+
+    init(seed: [SamsungPairingCredentialIdentity: SamsungPairingCredential] = [:]) {
+        values = seed
+    }
 
     func credential(for address: PrivateIPv4Address) -> SamsungPairingCredential? {
         values[Self.syntheticIdentity]
@@ -801,6 +889,7 @@ private actor InMemorySamsungCredentialStore: SamsungPairingCredentialStoring {
         for identity: SamsungPairingCredentialIdentity,
         discardingLegacyCredentialFor address: PrivateIPv4Address
     ) -> SamsungPairingCredential? {
+        lookups.append(identity)
         legacyValues[address] = nil
         if let credential = values[identity] {
             return credential
@@ -812,6 +901,7 @@ private actor InMemorySamsungCredentialStore: SamsungPairingCredentialStoring {
         _ credential: SamsungPairingCredential,
         for identity: SamsungPairingCredentialIdentity
     ) {
+        writes.append(identity)
         values[identity] = credential
     }
 

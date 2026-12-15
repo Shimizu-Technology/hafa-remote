@@ -984,7 +984,8 @@ enum SavedTVDiscoveryAssociation {
             // only an alias persisted after authentication may associate those records.
             let stableIDMatches =
                 candidate.brand != .sony
-                && saved.reportedDeviceID == candidate.reportedIdentifier
+                && (saved.reportedDeviceID == candidate.verifiedDeviceID
+                    || saved.reportedDeviceID == candidate.reportedIdentifier)
             return aliasMatches || stableIDMatches
         }
         guard let saved = matches.first else { return .newCandidate(candidate.connectionTarget) }

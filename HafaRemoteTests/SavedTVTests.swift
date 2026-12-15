@@ -88,10 +88,13 @@ struct SavedTVTests {
             modelName: "Synthetic Model", firmwareVersion: nil, lastKnownAddress: "198.51.100.47"
         )
         let candidate = DiscoveredTV(
-            brand: brand, reportedIdentifier: "synthetic-stable-id", displayName: "Synthetic Candidate",
+            brand: brand,
+            reportedIdentifier: brand == .samsung ? "synthetic-bonjour-alias" : "synthetic-stable-id",
+            displayName: "Synthetic Candidate",
             modelName: "Synthetic Model",
             address: try PrivateIPv4Address(documentationAddressForTesting: "198.51.100.48"),
-            controlPort: brand == .samsung ? 8002 : 7345
+            controlPort: brand == .samsung ? 8002 : 7345,
+            verifiedDeviceID: brand == .samsung ? "synthetic-stable-id" : nil
         )
         guard case .saved(let target) = SavedTVDiscoveryAssociation.resolve(candidate, savedTVs: [saved])
         else {
@@ -99,6 +102,7 @@ struct SavedTVTests {
             return
         }
         #expect(target.expectedSavedDeviceID == saved.reportedDeviceID)
+        #expect(target.expectedDiscoveredDeviceID == candidate.verifiedDeviceID)
         saved.pendingCredentialRemoval = true
         guard case .newCandidate = SavedTVDiscoveryAssociation.resolve(candidate, savedTVs: [saved]) else {
             Issue.record("Pending-removal credentials must not be selected")

@@ -64,7 +64,8 @@ actor SamsungDeviceInfoClient: SamsungDeviceInfoProviding {
         }
 
         do {
-            let (data, response) = try await session.data(from: url)
+            let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+            let (data, response) = try await session.data(for: request)
             guard let httpResponse = response as? HTTPURLResponse,
                 httpResponse.statusCode == 200
             else {

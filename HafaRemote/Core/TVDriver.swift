@@ -234,8 +234,10 @@ struct TVConnectionTarget: Equatable, Sendable {
     let address: PrivateIPv4Address
     let controlPort: UInt16?
     let suggestedDisplayName: String?
-    /// Required authenticated identity for a remembered TV; nil only for explicit new setup.
+    /// Stable identity required when reconnecting to a remembered TV.
     let expectedSavedDeviceID: String?
+    /// Device identity observed at the endpoint during discovery.
+    let expectedDiscoveredDeviceID: String?
     /// Discovery metadata locates an endpoint, but never authorizes credential selection.
     let discoveryIdentifier: String?
 
@@ -247,7 +249,8 @@ struct TVConnectionTarget: Equatable, Sendable {
         controlPort: UInt16?,
         suggestedDisplayName: String? = nil,
         expectedSavedDeviceID: String? = nil,
-        discoveryIdentifier: String? = nil
+        discoveryIdentifier: String? = nil,
+        expectedDiscoveredDeviceID: String? = nil
     ) {
         self.brand = brand
         self.reportedDeviceID = reportedDeviceID
@@ -255,6 +258,7 @@ struct TVConnectionTarget: Equatable, Sendable {
         self.controlPort = controlPort
         self.suggestedDisplayName = suggestedDisplayName
         self.expectedSavedDeviceID = expectedSavedDeviceID
+        self.expectedDiscoveredDeviceID = expectedDiscoveredDeviceID
         self.discoveryIdentifier = discoveryIdentifier
     }
     var discoveryDeviceKey: String {
@@ -270,16 +274,24 @@ struct TVConnectionTarget: Equatable, Sendable {
             controlPort: controlPort,
             suggestedDisplayName: suggestedDisplayName,
             expectedSavedDeviceID: identity,
-            discoveryIdentifier: discoveryIdentifier
+            discoveryIdentifier: discoveryIdentifier,
+            expectedDiscoveredDeviceID: expectedDiscoveredDeviceID
         )
     }
 
-    func validateConnectedIdentity(_ television: ConnectedTV) throws {
-        guard television.brand == brand,
-            expectedSavedDeviceID == nil || expectedSavedDeviceID == television.reportedDeviceID
+    func validateReportedIdentity(_ reportedDeviceID: String) throws {
+        guard expectedSavedDeviceID == nil || expectedSavedDeviceID == reportedDeviceID,
+            expectedDiscoveredDeviceID == nil || expectedDiscoveredDeviceID == reportedDeviceID
         else {
             throw TVDriverError.savedDeviceIdentityMismatch
         }
+    }
+
+    func validateConnectedIdentity(_ television: ConnectedTV) throws {
+        guard television.brand == brand else {
+            throw TVDriverError.savedDeviceIdentityMismatch
+        }
+        try validateReportedIdentity(television.reportedDeviceID)
     }
 }
 
