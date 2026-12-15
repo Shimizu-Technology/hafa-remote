@@ -21,6 +21,144 @@ struct SamsungDiscoveryTests {
         #expect(metadata.advertisedModelName == "Samsung Q70A")
     }
 
+    @MainActor
+    @Test(
+        "Stale and live advertisements preserve both verified TVs in either order", arguments: [false, true])
+    func resolvesSharedAliasInEitherOrder(staleFirst: Bool) async throws {
+        let oldAddress = try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.39")
+        let newAddress = try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.40")
+        let metadata = try #require(
+            SamsungBonjourMetadata(
+                txtRecordData: NetService.data(fromTXTRecord: [
+                    "id": Data("synthetic-tv-a-alias".utf8),
+                    "fn": Data("Synthetic TV A".utf8),
+                ]),
+                serviceName: "Synthetic TV A"
+            ))
+        let stale = metadata.candidate(
+            at: oldAddress,
+            deviceInfo: SamsungDeviceInfo(
+                reportedDeviceID: "synthetic-tv-b", modelName: "Synthetic Model B", firmwareVersion: nil,
+                supportsTokenAuthentication: true, displayName: "Synthetic TV B"))
+        let unnamedReplacement = metadata.candidate(
+            at: oldAddress,
+            deviceInfo: SamsungDeviceInfo(
+                reportedDeviceID: "synthetic-tv-b", modelName: "Synthetic Model B", firmwareVersion: nil,
+                supportsTokenAuthentication: true))
+        let live = metadata.candidate(
+            at: newAddress,
+            deviceInfo: SamsungDeviceInfo(
+                reportedDeviceID: "synthetic-tv-a", modelName: "Synthetic Model A", firmwareVersion: nil,
+                supportsTokenAuthentication: true, discoveryDUID: "uuid:SYNTHETIC-TV-A-ALIAS"))
+        let backend = ControllableDiscoveryBackend()
+        let store = TVDiscoveryStore(backend: backend)
+        let lookup = Task {
+            await store.findDevice(
+                stableDeviceKey: "samsung:synthetic-tv-a-alias", expectedSavedDeviceID: "synthetic-tv-a")
+        }
+        await backend.waitUntilStarted()
+        for candidate in staleFirst ? [stale, live] : [live, stale] {
+            backend.emit(.found(candidate))
+        }
+        backend.emit(.finished)
+
+        #expect(await lookup.value == live.connectionTarget)
+        #expect(store.televisions == [live, stale])
+        #expect(live.discoveryIdentifier == "synthetic-tv-a-alias")
+        #expect(live.displayName == "Synthetic TV A")
+        #expect(stale.discoveryIdentifier == nil)
+        #expect(stale.displayName == "Synthetic TV B")
+        #expect(unnamedReplacement.displayName == TVBrand.samsung.defaultDeviceName)
+        #expect(unnamedReplacement.discoveryIdentifier == nil)
+        #expect(Set(store.televisions.map(\.id)) == ["samsung:synthetic-tv-a", "samsung:synthetic-tv-b"])
+    }
+
+    @MainActor
+    @Test("A stale record at a TV's own endpoint keeps that TV's corroborated alias and name")
+    func staleRecordKeepsCorroboratedAlias() async throws {
+        let address = try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.39")
+        let live = DiscoveredTV(
+            reportedIdentifier: "synthetic-tv-b-alias", displayName: "Synthetic Bedroom TV",
+            modelName: "Synthetic Model", address: address, verifiedDeviceID: "synthetic-tv-b")
+        let stale = DiscoveredTV(
+            reportedIdentifier: "synthetic-tv-a-alias", displayName: "My TV",
+            modelName: "Synthetic Model", address: address, verifiedDeviceID: "synthetic-tv-b",
+            includesDiscoveryAlias: false)
+        let backend = ControllableDiscoveryBackend(initialEvents: [.found(live), .found(stale)])
+        let store = TVDiscoveryStore(backend: backend)
+        store.start()
+        await backend.waitUntilStarted()
+        #expect(store.televisions == [live])
+    }
+
+    @MainActor
+    @Test("Fresh Samsung endpoint evidence supersedes an occupied address without losing either identity")
+    func movesVerifiedTVToAnOccupiedEndpoint() async throws {
+        let first = try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.41")
+        let occupied = try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.42")
+        let newAddress = try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.43")
+        func candidate(_ label: String, at address: PrivateIPv4Address) -> DiscoveredTV {
+            DiscoveredTV(
+                reportedIdentifier: "synthetic-alias-\(label)", displayName: "Synthetic TV \(label)",
+                modelName: "Synthetic Model", address: address, verifiedDeviceID: "synthetic-tv-\(label)")
+        }
+        let originalA = candidate("a", at: occupied)
+        let originalB = candidate("b", at: first)
+        let movedB = candidate("b", at: occupied)
+        let movedA = candidate("a", at: newAddress)
+        // Both IDs have been listed, but neither can answer at the occupied
+        // address once a later response places a different TV there.
+        let backend = ControllableDiscoveryBackend(initialEvents: [
+            .found(originalB), .found(originalA), .found(movedB),
+        ])
+        let store = TVDiscoveryStore(backend: backend)
+        let lookup = Task {
+            await store.findDevice(
+                stableDeviceKey: "samsung:synthetic-alias-a", expectedSavedDeviceID: "synthetic-tv-a")
+        }
+        await backend.waitUntilStarted()
+        #expect(store.televisions == [movedB])
+
+        backend.emit(.found(movedA))
+        backend.emit(.finished)
+        #expect(await lookup.value == movedA.connectionTarget)
+        #expect(store.televisions == [movedA, movedB])
+    }
+
+    @MainActor
+    @Test(
+        "Recovery uses verified identity even when the saved alias changes or a different TV advertises the key",
+        arguments: [false, true])
+    func findsSavedTVByVerifiedIdentity(useSavedAlias: Bool) async throws {
+        let savedIdentity = "synthetic-saved-manual-tv"
+        let searchKey = useSavedAlias ? "synthetic-old-alias" : savedIdentity
+        let other = DiscoveredTV(
+            reportedIdentifier: searchKey, displayName: "Synthetic Other TV",
+            modelName: "Synthetic Model",
+            address: try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.44"),
+            verifiedDeviceID: "synthetic-other-tv"
+        )
+        let moved = DiscoveredTV(
+            reportedIdentifier: "synthetic-new-alias", displayName: "Synthetic Saved TV",
+            modelName: "Synthetic Model",
+            address: try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.45"),
+            verifiedDeviceID: savedIdentity
+        )
+        let backend = ControllableDiscoveryBackend()
+        let store = TVDiscoveryStore(backend: backend)
+        let lookup = Task {
+            await store.findDevice(
+                stableDeviceKey: "samsung:\(searchKey)",
+                expectedSavedDeviceID: useSavedAlias ? savedIdentity : nil)
+        }
+        await backend.waitUntilStarted()
+        backend.emit(.found(other))
+        backend.emit(.found(moved))
+        backend.emit(.finished)
+
+        #expect(await lookup.value == moved.connectionTarget)
+    }
+
     /// Discovery keeps a room-friendly name while merging endpoint advertisements.
     @Test("A discovery target carries its room-friendly TV name into pairing")
     func preservesDiscoveredDisplayName() throws {

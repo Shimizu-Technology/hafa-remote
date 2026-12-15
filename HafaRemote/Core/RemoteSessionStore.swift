@@ -8,6 +8,7 @@ final class RemoteSessionStore {
     private(set) var state: RemoteSessionState = .idle
     private(set) var lastConnectedTV: ConnectedTV?
     private(set) var hasInitiatedConnection = false
+    private(set) var failedSamsungPairingTarget: TVConnectionTarget?
     private var acceptsConnectedTVUpdates = true
     private var projectionRevision = 0
     private var stateRequestID: UUID?
@@ -111,6 +112,7 @@ final class RemoteSessionStore {
     {
         guard !Task.isCancelled else { return false }
         stateRequestID = requestID
+        failedSamsungPairingTarget = nil
         let expectedKey = target.flatMap { candidate in
             candidate.expectedSavedDeviceID.map { "\(candidate.brand.rawValue):\($0)" }
         }
@@ -190,12 +192,7 @@ final class RemoteSessionStore {
                     guard update.requestID == requestID, await controller.ownsStateUpdate(update),
                         case .connected(let television) = update.state
                     else { continue }
-                    if let target {
-                        guard television.brand == target.brand,
-                            target.expectedSavedDeviceID == nil
-                                || television.reportedDeviceID == target.expectedSavedDeviceID
-                        else { continue }
-                    }
+                    try target?.validateConnectedIdentity(television)
                     guard await isStillSelected() else { throw CancellationError() }
                     return television
                 }
@@ -227,6 +224,7 @@ final class RemoteSessionStore {
                 activityStartedAt: update.activityStartedAt)
         }
         lastProjectedStateAt = update.producedAt
+        failedSamsungPairingTarget = update.failedSamsungPairingTarget
         state = update.state
         if case .connected(let television) = state, acceptsConnectedTVUpdates {
             lastConnectedTV = television
@@ -345,15 +343,30 @@ final class RemoteSessionStore {
         guard TVDistributionPolicy.current.permits(brand) else {
             throw RemoteCredentialRemovalError.unsupported
         }
-        projectionRevision &+= 1
-        acceptsConnectedTVUpdates = false
-        lastConnectedTV = nil
-        clearDiagnosticScope()
+        prepareToForgetPairing()
         try await controller.forgetPairing(
             for: addressText,
             reportedDeviceID: reportedDeviceID,
             brand: brand
         )
+    }
+
+    func forgetAndRetryFailedSamsungPairing(for address: String) async throws {
+        guard let requestID = stateRequestID, let retryTarget = failedSamsungPairingTarget,
+            retryTarget.address.rawValue == address
+        else { throw CancellationError() }
+        prepareToForgetPairing()
+        try await controller.forgetPairing(for: address, samsungRepairRequestID: requestID)
+        try Task.checkCancellation()
+        guard stateRequestID == requestID else { throw CancellationError() }
+        await connect(to: retryTarget)
+    }
+
+    private func prepareToForgetPairing() {
+        projectionRevision &+= 1
+        acceptsConnectedTVUpdates = false
+        lastConnectedTV = nil
+        clearDiagnosticScope()
     }
 
     /// Removes an unselected TV's credential without altering the active remote session.

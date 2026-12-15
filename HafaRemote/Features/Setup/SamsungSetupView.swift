@@ -601,17 +601,20 @@ struct TVSetupView: View {
 
     private var requiresSavedTVManagement: Bool {
         SavedTVPairingRecovery.requiresManagement(
-            state: session.state, target: selectedTarget ?? initialTarget
+            state: session.state, target: selectedTarget ?? initialTarget,
+            failedSamsungTarget: session.failedSamsungPairingTarget, savedTVs: savedTVs
         )
     }
 
     private var canForgetPairing: Bool {
         guard !requiresSavedTVManagement else { return false }
+        let endpoint = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        if (selectedBrand ?? .samsung) == .samsung {
+            return session.failedSamsungPairingTarget?.address.rawValue == endpoint
+        }
         return switch session.state {
-        case .savedPairingRejected, .certificateChanged:
-            !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        case .failed(.timedOut(.forgetPairing)):
-            !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .savedPairingRejected, .certificateChanged, .failed(.timedOut(.forgetPairing)):
+            !endpoint.isEmpty
         default:
             false
         }
@@ -884,12 +887,17 @@ struct TVSetupView: View {
         isForgettingPairing = true
         defer { isForgettingPairing = false }
         hasAttemptedSetupConnection = true
+        let repairBrand = selectedBrand ?? selectedTarget?.brand ?? initialTarget?.brand ?? .samsung
+        let endpointAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
         let repairTarget = [selectedTarget, initialTarget]
             .compactMap { $0 }
-            .first(where: { $0.address.rawValue == address })
-        let repairBrand = repairTarget?.brand ?? selectedBrand ?? .samsung
+            .first(where: { $0.brand == repairBrand && $0.address.rawValue == endpointAddress })
         selectedBrand = repairBrand
         do {
+            if repairBrand == .samsung {
+                try await session.forgetAndRetryFailedSamsungPairing(for: endpointAddress)
+                return
+            }
             try await session.forgetPairing(
                 for: address,
                 reportedDeviceID:
@@ -960,11 +968,21 @@ struct TVSetupView: View {
 }
 
 enum SavedTVPairingRecovery {
-    static func requiresManagement(state: RemoteSessionState, target: TVConnectionTarget?) -> Bool {
-        guard target?.expectedSavedDeviceID != nil else { return false }
+    /// A saved TV's pairing is removed only from My TVs, where the user sees which TV it is.
+    /// That covers a remembered target, and also a manual attempt whose endpoint reported the ID
+    /// of a TV already in the library: setup never offers an inline forget for it.
+    static func requiresManagement(
+        state: RemoteSessionState, target: TVConnectionTarget?,
+        failedSamsungTarget: TVConnectionTarget? = nil, savedTVs: [SavedTV] = []
+    ) -> Bool {
         switch state {
-        case .savedPairingRejected, .certificateChanged: return true
+        case .savedPairingRejected, .certificateChanged: break
         default: return false
+        }
+        if target?.expectedSavedDeviceID != nil { return true }
+        guard let failedID = failedSamsungTarget?.expectedDiscoveredDeviceID else { return false }
+        return savedTVs.contains {
+            $0.brand == .samsung && $0.reportedDeviceID == failedID && !$0.pendingCredentialRemoval
         }
     }
 }
@@ -979,12 +997,12 @@ enum SavedTVDiscoveryAssociation {
     static func resolve(_ candidate: DiscoveredTV, savedTVs: [SavedTV]) -> Self {
         let matches = savedTVs.filter { saved in
             guard saved.brand == candidate.brand, !saved.pendingCredentialRemoval else { return false }
-            let aliasMatches = saved.discoveryIdentifier == candidate.reportedIdentifier
+            let aliasMatches = candidate.discoveryIdentifier.map { saved.discoveryIdentifier == $0 } ?? false
             // Sony's advertisement hash has the shape of a certificate fingerprint;
             // only an alias persisted after authentication may associate those records.
             let stableIDMatches =
                 candidate.brand != .sony
-                && saved.reportedDeviceID == candidate.reportedIdentifier
+                && saved.reportedDeviceID == (candidate.verifiedDeviceID ?? candidate.reportedIdentifier)
             return aliasMatches || stableIDMatches
         }
         guard let saved = matches.first else { return .newCandidate(candidate.connectionTarget) }

@@ -7,6 +7,9 @@ struct DiscoveredTV: Identifiable, Equatable, Sendable,
 {
     let brand: TVBrand
     let reportedIdentifier: String
+    let discoveryIdentifier: String?
+    /// Stable ID obtained from the Samsung device-information endpoint.
+    let verifiedDeviceID: String?
     let displayName: String
     let modelName: String
     let address: PrivateIPv4Address
@@ -18,27 +21,39 @@ struct DiscoveredTV: Identifiable, Equatable, Sendable,
         displayName: String,
         modelName: String,
         address: PrivateIPv4Address,
-        controlPort: UInt16? = nil
+        controlPort: UInt16? = nil,
+        verifiedDeviceID: String? = nil,
+        includesDiscoveryAlias: Bool = true
     ) {
         self.brand = brand
         self.reportedIdentifier = reportedIdentifier
+        self.discoveryIdentifier = includesDiscoveryAlias ? reportedIdentifier : nil
+        self.verifiedDeviceID = verifiedDeviceID
         self.displayName = displayName
         self.modelName = modelName
         self.address = address
         self.controlPort = controlPort
     }
 
-    var id: String { "\(brand.rawValue):\(reportedIdentifier)" }
+    var id: String { "\(brand.rawValue):\(verifiedDeviceID ?? reportedIdentifier)" }
 
     var connectionTarget: TVConnectionTarget {
         TVConnectionTarget(
             brand: brand,
-            reportedDeviceID: reportedIdentifier,
+            reportedDeviceID: verifiedDeviceID ?? reportedIdentifier,
             address: address,
             controlPort: controlPort,
             suggestedDisplayName: displayName,
-            discoveryIdentifier: reportedIdentifier
+            discoveryIdentifier: discoveryIdentifier,
+            expectedDiscoveredDeviceID: verifiedDeviceID
         )
+    }
+
+    fileprivate func matchesDiscoveryKey(_ key: String, expectedSavedDeviceID: String?) -> Bool {
+        if let verifiedDeviceID, let expectedSavedDeviceID {
+            return key.hasPrefix("\(brand.rawValue):") && verifiedDeviceID == expectedSavedDeviceID
+        }
+        return id == key
     }
 
     var description: String { "DiscoveredTV(redacted)" }
@@ -95,6 +110,7 @@ protocol TVDiscoveryBackend: AnyObject {
 final class TVDiscoveryStore {
     private struct IdentityWaiter {
         let stableDeviceKey: String
+        let expectedSavedDeviceID: String?
         let continuation: CheckedContinuation<TVConnectionTarget?, Never>
     }
 
@@ -114,6 +130,8 @@ final class TVDiscoveryStore {
     @ObservationIgnored private var scanGeneration = UUID()
     @ObservationIgnored private var identityWaiters: [UUID: IdentityWaiter] = [:]
     @ObservationIgnored private var progressHandler: (@MainActor (TVDiscoveryProgress) -> Void)?
+    @ObservationIgnored private var verifiedSamsungCandidates: [String: DiscoveredTV] = [:]
+    @ObservationIgnored private var samsungEndpointOwners: [PrivateIPv4Address: String] = [:]
 
     init(
         backend: (any TVDiscoveryBackend)? = nil,
@@ -138,6 +156,8 @@ final class TVDiscoveryStore {
     func start(onProgress: (@MainActor (TVDiscoveryProgress) -> Void)? = nil) {
         stop(resetState: false)
         televisions = []
+        verifiedSamsungCandidates.removeAll()
+        samsungEndpointOwners.removeAll()
         progress = []
         progressHandler = onProgress
         isSearching = true
@@ -165,12 +185,17 @@ final class TVDiscoveryStore {
     }
 
     /// Finds a previously saved TV by stable brand-scoped identity, regardless of its current IP.
-    func findDevice(stableDeviceKey: String) async -> TVConnectionTarget? {
+    func findDevice(stableDeviceKey: String, expectedSavedDeviceID: String? = nil) async
+        -> TVConnectionTarget?
+    {
         // A remembered endpoint is only a cache. Every recovery attempt needs a
         // new scan so a second DHCP move cannot reuse the previous result.
         start()
+        let match = televisions.first {
+            $0.matchesDiscoveryKey(stableDeviceKey, expectedSavedDeviceID: expectedSavedDeviceID)
+        }
         guard isSearching else {
-            return televisions.first(where: { $0.id == stableDeviceKey })?.connectionTarget
+            return match?.connectionTarget
         }
 
         let waiterID = UUID()
@@ -178,11 +203,12 @@ final class TVDiscoveryStore {
             await withCheckedContinuation { continuation in
                 if Task.isCancelled {
                     continuation.resume(returning: nil)
-                } else if let match = televisions.first(where: { $0.id == stableDeviceKey }) {
+                } else if let match {
                     continuation.resume(returning: match.connectionTarget)
                 } else {
                     identityWaiters[waiterID] = IdentityWaiter(
                         stableDeviceKey: stableDeviceKey,
+                        expectedSavedDeviceID: expectedSavedDeviceID,
                         continuation: continuation
                     )
                 }
@@ -217,47 +243,25 @@ final class TVDiscoveryStore {
             guard TVDistributionPolicy.current.permits(television.brand) else { return }
             recordProgress(TVDiscoveryProgress(brand: television.brand, stage: .candidateReady))
             guard scanGeneration == generation else { return }
-            if var endpointIndex = televisions.firstIndex(where: {
-                $0.brand == television.brand && $0.address == television.address
-                    && $0.controlPort == television.controlPort
-            }) {
-                if televisions[endpointIndex].id == television.id {
-                    televisions[endpointIndex] = television
-                } else {
-                    if let identityIndex = televisions.firstIndex(where: { $0.id == television.id }) {
-                        televisions.remove(at: identityIndex)
-                        if identityIndex < endpointIndex {
-                            endpointIndex -= 1
-                        }
-                    }
-                    let existing = televisions[endpointIndex]
-                    if Self.displayNameScore(television.displayName)
-                        > Self.displayNameScore(existing.displayName)
-                    {
-                        televisions[endpointIndex] = DiscoveredTV(
-                            brand: existing.brand,
-                            reportedIdentifier: existing.reportedIdentifier,
-                            displayName: television.displayName,
-                            modelName: existing.modelName,
-                            address: existing.address,
-                            controlPort: existing.controlPort
-                        )
-                    }
-                }
-            } else if let identityIndex = televisions.firstIndex(where: { $0.id == television.id }) {
-                televisions[identityIndex] = television
+            let canonical: DiscoveredTV?
+            if television.brand == .samsung, let identity = television.verifiedDeviceID {
+                canonical = mergeVerifiedSamsungCandidate(television, identity: identity)
             } else {
-                televisions.append(television)
+                canonical = mergeUnverifiedCandidate(television)
             }
             televisions.sort {
                 let nameOrder = $0.displayName.localizedCaseInsensitiveCompare($1.displayName)
                 if nameOrder != .orderedSame {
                     return nameOrder == .orderedAscending
                 }
-                return $0.brand.rawValue < $1.brand.rawValue
+                if $0.brand != $1.brand { return $0.brand.rawValue < $1.brand.rawValue }
+                // Same-named TVs keep a stable order between discovery events.
+                if $0.address != $1.address { return $0.address.rawValue < $1.address.rawValue }
+                if $0.controlPort != $1.controlPort { return ($0.controlPort ?? 0) < ($1.controlPort ?? 0) }
+                return $0.id < $1.id
             }
             state = .results
-            if let canonical = televisions.first(where: { $0.id == television.id }) {
+            if let canonical {
                 resolveIdentityWaiters(with: canonical)
             }
         case .finished:
@@ -271,6 +275,64 @@ final class TVDiscoveryStore {
             state = televisions.isEmpty ? .failed : .results
             finishIdentityWaiters()
         }
+    }
+
+    private func mergeVerifiedSamsungCandidate(_ television: DiscoveredTV, identity: String) -> DiscoveredTV {
+        // Keep identity and endpoint evidence separately. A superseded endpoint
+        // stays hidden until a new REST response confirms who is there.
+        // A later record at the same endpoint without a corroborated alias (a stale cached
+        // advertisement) must not erase the alias and name this TV's own record proved.
+        var television = television
+        if let existing = verifiedSamsungCandidates[identity], existing.address == television.address,
+            existing.discoveryIdentifier != nil, television.discoveryIdentifier == nil
+        {
+            television = existing
+        }
+        verifiedSamsungCandidates[identity] = television
+        samsungEndpointOwners[television.address] = identity
+        televisions.removeAll {
+            $0.brand == .samsung
+                && ($0.verifiedDeviceID != nil || $0.id == television.id || $0.address == television.address)
+        }
+        televisions.append(
+            contentsOf: verifiedSamsungCandidates.values.filter {
+                samsungEndpointOwners[$0.address] == $0.verifiedDeviceID
+            })
+        return television
+    }
+
+    private func mergeUnverifiedCandidate(_ television: DiscoveredTV) -> DiscoveredTV? {
+        if television.brand == .samsung,
+            samsungEndpointOwners[television.address] != nil
+                || televisions.contains(where: { $0.id == television.id && $0.verifiedDeviceID != nil })
+        {
+            return nil
+        }
+        let existing = televisions.first {
+            $0.brand == television.brand && $0.address == television.address
+                && $0.controlPort == television.controlPort
+        }
+        guard let existing, existing.id != television.id else {
+            televisions.removeAll { $0.id == television.id }
+            televisions.append(television)
+            return television
+        }
+        televisions.removeAll { $0.id == television.id }
+        if Self.displayNameScore(television.displayName) > Self.displayNameScore(existing.displayName),
+            let index = televisions.firstIndex(where: { $0.id == existing.id })
+        {
+            televisions[index] = DiscoveredTV(
+                brand: existing.brand,
+                reportedIdentifier: existing.reportedIdentifier,
+                displayName: television.displayName,
+                modelName: existing.modelName,
+                address: existing.address,
+                controlPort: existing.controlPort
+            )
+        }
+        // An endpoint duplicate with a different service identity is only a
+        // display-name update. Its service ID cannot resolve a saved lookup.
+        return nil
     }
 
     private func finishSearch() {
@@ -340,7 +402,9 @@ final class TVDiscoveryStore {
 
     private func resolveIdentityWaiters(with television: DiscoveredTV) {
         let matches = identityWaiters.filter {
-            $0.value.stableDeviceKey == television.id
+            television.matchesDiscoveryKey(
+                $0.value.stableDeviceKey, expectedSavedDeviceID: $0.value.expectedSavedDeviceID
+            )
         }
         for (id, waiter) in matches {
             identityWaiters[id] = nil
@@ -396,6 +460,29 @@ struct SamsungBonjourMetadata: Equatable, Sendable {
         advertisedModelName = Self.value(for: "md", in: record).map {
             Self.cleaned($0, fallback: TVBrand.samsung.defaultDeviceName)
         }
+    }
+
+    func candidate(at address: PrivateIPv4Address, deviceInfo: SamsungDeviceInfo) -> DiscoveredTV {
+        // A cached Bonjour record may now resolve to another television.
+        // Keep its metadata only if the REST identity corroborates the alias.
+        let aliasMatches = [deviceInfo.reportedDeviceID, deviceInfo.discoveryDUID]
+            .compactMap { $0 }
+            .contains { Self.normalizedIdentity($0) == Self.normalizedIdentity(reportedIdentifier) }
+        let fallbackName = aliasMatches ? displayName : TVBrand.samsung.defaultDeviceName
+        let name = deviceInfo.displayName.map { Self.cleaned($0, fallback: fallbackName) } ?? fallbackName
+        return DiscoveredTV(
+            reportedIdentifier: aliasMatches ? reportedIdentifier : deviceInfo.reportedDeviceID,
+            displayName: name,
+            modelName: deviceInfo.modelName,
+            address: address,
+            verifiedDeviceID: deviceInfo.reportedDeviceID,
+            includesDiscoveryAlias: aliasMatches
+        )
+    }
+
+    private static func normalizedIdentity(_ identity: String) -> String {
+        let lowercased = identity.lowercased()
+        return lowercased.hasPrefix("uuid:") ? String(lowercased.dropFirst(5)) : lowercased
     }
 
     private static func value(for key: String, in record: [String: Data]) -> String? {
@@ -506,16 +593,7 @@ final class SamsungBonjourDiscoveryBackend: NSObject, TVDiscoveryBackend {
                     return
                 }
 
-                self.eventHandler?(
-                    .found(
-                        DiscoveredTV(
-                            reportedIdentifier: metadata.reportedIdentifier,
-                            displayName: metadata.displayName,
-                            modelName: deviceInfo.modelName,
-                            address: address
-                        )
-                    )
-                )
+                self.eventHandler?(.found(metadata.candidate(at: address, deviceInfo: deviceInfo)))
             } catch {
                 guard !Task.isCancelled, let self, self.validationTasks[serviceID]?.id == operationID else {
                     return
@@ -602,6 +680,7 @@ extension SamsungBonjourDiscoveryBackend: NetServiceDelegate {
     final class TVDiscoveryFixtureBackend: TVDiscoveryBackend {
         enum Fixture {
             case television
+            case televisionAfterAddressChange
             case sonyTelevision
             case vizioTelevision
             case noResults
@@ -624,6 +703,10 @@ extension SamsungBonjourDiscoveryBackend: NetServiceDelegate {
             switch fixture {
             case .television:
                 publishTelevision(brand: .samsung, to: eventHandler)
+            case .televisionAfterAddressChange:
+                publishTelevision(
+                    brand: .samsung, addressText: startCount == 1 ? "192.0.2.20" : "192.0.2.21",
+                    to: eventHandler)
             case .sonyTelevision:
                 publishTelevision(brand: .sony, to: eventHandler)
             case .vizioTelevision:
@@ -656,9 +739,10 @@ extension SamsungBonjourDiscoveryBackend: NetServiceDelegate {
 
         private func publishTelevision(
             brand: TVBrand,
+            addressText: String = "192.0.2.20",
             to eventHandler: @escaping @MainActor @Sendable (TVDiscoveryBackendEvent) -> Void
         ) {
-            guard let address = try? PrivateIPv4Address(documentationAddressForTesting: "192.0.2.20") else {
+            guard let address = try? PrivateIPv4Address(documentationAddressForTesting: addressText) else {
                 eventHandler(.failed)
                 return
             }
@@ -683,7 +767,8 @@ extension SamsungBonjourDiscoveryBackend: NetServiceDelegate {
                         displayName: "Living Room TV",
                         modelName: modelName,
                         address: address,
-                        controlPort: controlPort
+                        controlPort: controlPort,
+                        verifiedDeviceID: brand == .samsung ? "synthetic-samsung-id" : nil
                     )
                 )
             )

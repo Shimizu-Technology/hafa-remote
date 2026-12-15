@@ -6,6 +6,37 @@ final class HafaRemoteUITests: XCTestCase {
         continueAfterFailure = false
     }
 
+    @MainActor
+    func testDiscoveryRejectsReusedAddressAndFindsTheSelectedTVAgain() {
+        let app = makeApplication()
+        app.launchArguments.append("-ui-testing-discovery-address-reuse")
+        app.launch()
+
+        let addTV = app.buttons["addTVButton"]
+        XCTAssertTrue(addTV.waitForExistence(timeout: 5))
+        addTV.tap()
+        let candidate = app.buttons["discoveredTVButton"]
+        XCTAssertTrue(candidate.waitForExistence(timeout: 5))
+        candidate.tap()
+
+        let recovery = app.buttons["Find TVs Again"]
+        for _ in 0..<4 where !recovery.isHittable { panSetupGutter(in: app, upward: true) }
+        XCTAssertTrue(recovery.isHittable)
+        let error = app.staticTexts["setupErrorMessage"]
+        XCTAssertTrue(error.exists)
+        XCTAssertTrue(error.label.contains("A different TV is using the remembered address"))
+        XCTAssertFalse(app.staticTexts["remoteTVName"].exists)
+        recovery.tap()
+
+        XCTAssertTrue(error.waitForNonExistence(timeout: 5))
+        for _ in 0..<4 where !candidate.isHittable { panSetupGutter(in: app, upward: false) }
+        XCTAssertTrue(candidate.isHittable)
+        candidate.tap()
+        let remoteName = app.staticTexts["remoteTVName"]
+        XCTAssertTrue(remoteName.waitForExistence(timeout: 5))
+        XCTAssertEqual(remoteName.label, "Living Room TV")
+    }
+
     /// Verifies that the primary empty-state action remains discoverable and opens setup.
     @MainActor
     func testEmptyStateOpensTVSetup() throws {

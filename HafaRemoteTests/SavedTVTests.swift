@@ -22,6 +22,34 @@ struct SavedTVTests {
     }
 
     @MainActor
+    @Test("A manual attempt that reached a saved TV sends its repair to My TVs")
+    func manualRepairOfSavedTVRequiresManagement() throws {
+        let address = try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.46")
+        let manual = TVConnectionTarget(
+            brand: .samsung, reportedDeviceID: "manual-pairing-candidate", address: address, controlPort: nil)
+        let failed = TVConnectionTarget(
+            brand: .samsung, reportedDeviceID: "synthetic-tv-b", address: address, controlPort: nil,
+            expectedDiscoveredDeviceID: "synthetic-tv-b")
+        let savedB = SavedTV(
+            brand: .samsung, reportedDeviceID: "synthetic-tv-b", displayName: "Synthetic TV B",
+            modelName: "Synthetic Model", firmwareVersion: nil, lastKnownAddress: "192.0.2.47")
+        #expect(
+            SavedTVPairingRecovery.requiresManagement(
+                state: .certificateChanged, target: manual, failedSamsungTarget: failed, savedTVs: [savedB]))
+        #expect(
+            !SavedTVPairingRecovery.requiresManagement(
+                state: .certificateChanged, target: manual, failedSamsungTarget: failed, savedTVs: []))
+        savedB.pendingCredentialRemoval = true
+        #expect(
+            !SavedTVPairingRecovery.requiresManagement(
+                state: .savedPairingRejected, target: manual, failedSamsungTarget: failed, savedTVs: [savedB])
+        )
+        #expect(
+            !SavedTVPairingRecovery.requiresManagement(
+                state: .offline, target: manual, failedSamsungTarget: failed, savedTVs: [savedB]))
+    }
+
+    @MainActor
     @Test("Colliding saved discovery aliases require a deliberate choice in either order")
     func collidingAliasesNeverPickAnArbitraryPin() throws {
         let alias = "synthetic-colliding-service-alias"
@@ -88,10 +116,13 @@ struct SavedTVTests {
             modelName: "Synthetic Model", firmwareVersion: nil, lastKnownAddress: "198.51.100.47"
         )
         let candidate = DiscoveredTV(
-            brand: brand, reportedIdentifier: "synthetic-stable-id", displayName: "Synthetic Candidate",
+            brand: brand,
+            reportedIdentifier: brand == .samsung ? "synthetic-bonjour-alias" : "synthetic-stable-id",
+            displayName: "Synthetic Candidate",
             modelName: "Synthetic Model",
             address: try PrivateIPv4Address(documentationAddressForTesting: "198.51.100.48"),
-            controlPort: brand == .samsung ? 8002 : 7345
+            controlPort: brand == .samsung ? 8002 : 7345,
+            verifiedDeviceID: brand == .samsung ? "synthetic-stable-id" : nil
         )
         guard case .saved(let target) = SavedTVDiscoveryAssociation.resolve(candidate, savedTVs: [saved])
         else {
@@ -99,11 +130,34 @@ struct SavedTVTests {
             return
         }
         #expect(target.expectedSavedDeviceID == saved.reportedDeviceID)
+        #expect(target.expectedDiscoveredDeviceID == candidate.verifiedDeviceID)
         saved.pendingCredentialRemoval = true
         guard case .newCandidate = SavedTVDiscoveryAssociation.resolve(candidate, savedTVs: [saved]) else {
             Issue.record("Pending-removal credentials must not be selected")
             return
         }
+    }
+
+    @MainActor
+    @Test("A Samsung alias that resembles a saved ID cannot override the verified ID")
+    func samsungAliasCannotMasqueradeAsSavedIdentity() throws {
+        let saved = SavedTV(
+            reportedDeviceID: "synthetic-manual-tv", displayName: "Synthetic Saved TV",
+            modelName: "Synthetic Model", firmwareVersion: nil, lastKnownAddress: "198.51.100.45"
+        )
+        let candidate = DiscoveredTV(
+            reportedIdentifier: saved.reportedDeviceID, displayName: "Synthetic Nearby TV",
+            modelName: "Synthetic Model",
+            address: try PrivateIPv4Address(documentationAddressForTesting: "198.51.100.46"),
+            verifiedDeviceID: "synthetic-different-tv"
+        )
+        guard
+            case .newCandidate(let target) = SavedTVDiscoveryAssociation.resolve(candidate, savedTVs: [saved])
+        else {
+            Issue.record("Only the verified ID may match a saved Samsung device ID")
+            return
+        }
+        #expect(target.reportedDeviceID == candidate.verifiedDeviceID)
     }
 
     @MainActor

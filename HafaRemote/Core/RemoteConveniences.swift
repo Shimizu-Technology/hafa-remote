@@ -265,14 +265,20 @@ enum ManualTVTargetFactory {
         }
         let rememberedPort = remembered?.controlPort
         let usesKnownLegacyPort = brand == .vizio && rememberedPort == 9000
+        // A manual attempt without a saved identity can resolve to a different TV.
+        let canReuseDiscoveryAlias =
+            remembered?.expectedDiscoveredDeviceID == nil
+            || remembered?.expectedDiscoveredDeviceID == remembered?.expectedSavedDeviceID
         return TVConnectionTarget(
             brand: brand,
-            reportedDeviceID: remembered?.reportedDeviceID ?? "manual-pairing-candidate",
+            reportedDeviceID: (canReuseDiscoveryAlias
+                ? remembered?.reportedDeviceID : remembered?.expectedSavedDeviceID)
+                ?? "manual-pairing-candidate",
             address: address,
             controlPort: brand == .vizio && (vizioPort == 7345 || vizioPort == 9000)
                 ? vizioPort : usesKnownLegacyPort ? 9000 : port,
             expectedSavedDeviceID: remembered?.expectedSavedDeviceID,
-            discoveryIdentifier: remembered?.discoveryIdentifier
+            discoveryIdentifier: canReuseDiscoveryAlias ? remembered?.discoveryIdentifier : nil
         )
     }
 }
