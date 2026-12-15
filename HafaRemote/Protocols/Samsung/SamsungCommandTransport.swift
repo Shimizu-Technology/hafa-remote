@@ -158,10 +158,12 @@ actor SamsungCommandTransport: SamsungTransporting {
             throw SamsungConnectionError.notConnected
         }
         let query = appQuery
-        let requestCatalog: @Sendable () async throws -> Void = { [self] in
+        let requestCatalog: SamsungAppListQuery.Send = { [self] beginWrite in
             let message = try SamsungAppCodec.request()
             _ = try await scheduleWrite(.catalogFrame) {
-                try await self.writeAppFrame(message, on: socket, peer: liveness)
+                try await self.writeFrames(
+                    [message], on: socket, peer: liveness, beginCatalogWrite: beginWrite)
+                return .sent
             }
         }
         switch request {
@@ -195,19 +197,20 @@ actor SamsungCommandTransport: SamsungTransporting {
 
     private func writeFrames(
         _ messages: [URLSessionWebSocketTask.Message], on socket: URLSessionWebSocketTask,
-        peer: TVPeerLiveness
+        peer: TVPeerLiveness, beginCatalogWrite: SamsungAppListQuery.StartWrite? = nil
     ) async throws {
         try await commandSerializer.perform { [self] in
-            try await sendFrames(messages, on: socket, peer: peer)
+            try await sendFrames(messages, on: socket, peer: peer, beginCatalogWrite: beginCatalogWrite)
         }
     }
 
     private func sendFrames(
         _ messages: [URLSessionWebSocketTask.Message], on socket: URLSessionWebSocketTask,
-        peer: TVPeerLiveness
+        peer: TVPeerLiveness, beginCatalogWrite: SamsungAppListQuery.StartWrite?
     ) async throws {
         guard webSocket === socket, liveness === peer, !peer.isClosed else { throw CancellationError() }
         try RemoteCommandWriteContext.check()
+        try beginCatalogWrite?()
 
         let result = RemoteSessionTimeoutRace<Void>()
         socketWriteResult = result

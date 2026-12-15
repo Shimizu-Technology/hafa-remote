@@ -29,7 +29,7 @@ final class HafaRemoteConvenienceUITests: XCTestCase {
     }
 
     @MainActor
-    func testPadAndVolumeHoldReleaseDropUnsentRepeats() {
+    func testPadAndVolumeHoldReleaseDropUnsentRepeats() throws {
         let app = launch(
             extra: [
                 "-convenience-hold-trace", "-convenience-visible-trace", "-remoteUsesSwipeNavigation", "NO",
@@ -57,6 +57,10 @@ final class HafaRemoteConvenienceUITests: XCTestCase {
             button.press(forDuration: 1.2)
             expected += ",\(key)"
             assertTrace(expected, in: app)
+            // The fixture freezes command age and records repeat admission while the first write is parked.
+            let admitted = try XCTUnwrap(finishWrite.value as? String)
+            XCTAssertTrue(
+                admitted.split(separator: ",").contains(Substring(key)), "No \(key) repeat was admitted")
             finishWrite.tap()
             reveal(select, in: app, direction: .down)
             select.tap()

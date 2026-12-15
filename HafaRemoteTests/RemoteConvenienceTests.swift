@@ -560,16 +560,19 @@ struct RemoteConvenienceTests {
     func boundedSamsungQuery() async throws {
         let query = SamsungAppListQuery()
         do {
-            _ = try await query.query(timeout: .milliseconds(1), send: {})
+            _ = try await query.query(timeout: .milliseconds(1), send: { try $0() })
             Issue.record("Expected bounded app query timeout")
         } catch { #expect(error as? TVConvenienceError == .timedOut) }
         await query.receive(.success([]))
         do {
-            _ = try await query.query(send: {})
+            _ = try await query.query(send: { try $0() })
             Issue.record("A timed-out session must reject a new indistinguishable query")
         } catch { #expect(error as? TVConvenienceError == .unavailable) }
         await query.reset()
-        let apps = try await query.query(send: { await query.receive(.success([])) })
+        let apps = try await query.query(send: {
+            try $0()
+            await query.receive(.success([]))
+        })
         #expect(apps.isEmpty)
     }
 
@@ -582,7 +585,10 @@ struct RemoteConvenienceTests {
         let query = SamsungAppListQuery()
         let app = try TVAppShortcut(
             name: "Synthetic", target: .samsung(appID: "synthetic-app", deepLink: false))
-        _ = try await query.query { await query.receive(.success([app])) }
+        _ = try await query.query {
+            try $0()
+            await query.receive(.success([app]))
+        }
         await transport.installSocket(
             session.webSocketTask(with: url), in: session, liveness: TVPeerLiveness { _ in }, appQuery: query)
         let reject: @Sendable () throws -> Void = {

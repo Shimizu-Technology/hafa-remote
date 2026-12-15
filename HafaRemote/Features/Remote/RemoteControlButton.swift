@@ -9,7 +9,7 @@ enum RemoteControlShape {
     case bare
 }
 
-typealias RemoteControlInput = @MainActor @Sendable (RemoteCommand, RemoteCommandHold?) -> Void
+typealias RemoteControlInput = @MainActor @Sendable (RemoteCommand, RemoteInputLifetime?) -> Void
 
 struct RemoteControlButton: View {
     @Environment(\.scenePhase) private var scenePhase
@@ -137,13 +137,13 @@ struct RemoteControlButtonStyle: ButtonStyle {
 /// first step already played the touch-down tap, and a new press starts over.
 struct RemoteRepeatFeedback {
     private(set) var ticks = 0
-    private var hold: RemoteCommandHold?
+    private var hold: RemoteInputLifetime?
     private var hasActivated = false
 
     mutating func pressChanged(_ pressed: Bool) {
         if pressed {
             if hold?.isActive != true {
-                hold = RemoteCommandHold()
+                hold = RemoteInputLifetime()
                 hasActivated = false
             }
         } else {
@@ -162,7 +162,7 @@ struct RemoteRepeatFeedback {
     }
 
     /// The first native activation is a tap. VoiceOver also uses this path without a press.
-    mutating func activation(isAccessibilityActivation: Bool = false) -> RemoteCommandHold? {
+    mutating func activation(isAccessibilityActivation: Bool = false) -> RemoteInputLifetime? {
         guard !isAccessibilityActivation, let hold else { return nil }
         // Keep an invalidated owner until SwiftUI reports the end of this physical press.
         guard hold.isActive else { return hold }

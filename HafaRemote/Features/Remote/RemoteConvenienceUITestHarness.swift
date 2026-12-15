@@ -27,6 +27,7 @@
             let television = ConvenienceUIFixtureDriver.television(
                 brand: brand, identity: "synthetic-ui-a", negotiated: negotiated)
             tracesHolds = arguments.contains("-convenience-hold-trace")
+            let holdTime: ContinuousClock.Instant? = tracesHolds ? .now : nil
             let driver = ConvenienceUIFixtureDriver(
                 brand: brand, negotiated: negotiated, television: television, probe: probe,
                 tracesHolds: tracesHolds)
@@ -37,7 +38,8 @@
             _session = State(
                 initialValue: RemoteSessionStore(
                     controller: RemoteSessionController(
-                        driver: driver, clock: clock, initialState: .connected(television)),
+                        driver: driver, clock: clock, initialState: .connected(television),
+                        commandNow: { holdTime ?? .now }),
                     initialState: .connected(television)))
             let suite = "com.shimizutechnology.hafaremote.synthetic-convenience-ui"
             guard let defaults = UserDefaults(suiteName: suite) else {
@@ -73,8 +75,11 @@
                                 request, expectedDeviceKey: television.stableDeviceKey)
                         },
                         inputConnectionID: writeScope?.connectionID,
-                        submitCommand: { command, hold in
-                            session.submitInput(command, hold: hold, scope: writeScope)
+                        submitCommand: { command, lifetime in
+                            let admitted = session.submitInput(command, lifetime: lifetime, scope: writeScope)
+                            if tracesHolds, admitted, lifetime?.repeatID != nil {
+                                probe.admittedRepeats.insert(command.rawValue)
+                            }
                         },
                         action: { command in
                             try? await session.send(command, expectedDeviceKey: television.stableDeviceKey)
@@ -125,6 +130,7 @@
                 if tracesHolds {
                     Button("Finish Fixture Write") { Task { await driver.finishParkedWrite() } }
                         .accessibilityIdentifier("finishFixtureWrite")
+                        .accessibilityValue(probe.admittedRepeats.sorted().joined(separator: ","))
                 }
                 if ProcessInfo.processInfo.arguments.contains("-convenience-visible-trace") {
                     // An opaque, bounded DEBUG witness stays in the AX tree without covering controls.
@@ -154,6 +160,7 @@
 
     @MainActor @Observable final class ConvenienceUIProbe {
         var lastEvent = "none"
+        var admittedRepeats: Set<String> = []
     }
 
     actor ConvenienceUIFixtureDriver: RemoteSessionDriving {

@@ -1,10 +1,14 @@
 import Foundation
 import os
 
-/// A physical press owns its repeat ticks. Releasing it never cancels a write already sent.
-final class RemoteCommandHold: Sendable {
-    let id = UUID()
+/// A press or swipe pad owns its input until the write starts.
+final class RemoteInputLifetime: Sendable {
+    let repeatID: UUID?
     private let state = OSAllocatedUnfairLock(initialState: true)
+
+    init(coalescesRepeats: Bool = true) {
+        repeatID = coalescesRepeats ? UUID() : nil
+    }
 
     var isActive: Bool { state.withLock { $0 } }
 
@@ -35,7 +39,7 @@ final class RemoteSessionWriteQueue: Sendable {
     final class Entry: Sendable {
         let sequence: UInt64
         let scope: Scope
-        let hold: RemoteCommandHold?
+        let lifetime: RemoteInputLifetime?
         let startedAt: ContinuousClock.Instant
         let run: @Sendable (Entry) async throws -> Void
         private let completion: @Sendable (Result<Void, Error>) -> Void
@@ -48,13 +52,14 @@ final class RemoteSessionWriteQueue: Sendable {
         private let state = OSAllocatedUnfairLock(initialState: State())
 
         init(
-            sequence: UInt64, scope: Scope, hold: RemoteCommandHold?, startedAt: ContinuousClock.Instant,
+            sequence: UInt64, scope: Scope, lifetime: RemoteInputLifetime?,
+            startedAt: ContinuousClock.Instant,
             run: @escaping @Sendable (Entry) async throws -> Void,
             completion: @escaping @Sendable (Result<Void, Error>) -> Void
         ) {
             self.sequence = sequence
             self.scope = scope
-            self.hold = hold
+            self.lifetime = lifetime
             self.startedAt = startedAt
             self.run = run
             self.completion = completion
@@ -77,13 +82,13 @@ final class RemoteSessionWriteQueue: Sendable {
             task?.cancel()
         }
 
-        private var maximumAge: Duration { hold == nil ? .seconds(3) : .milliseconds(250) }
+        private var maximumAge: Duration { lifetime?.repeatID == nil ? .seconds(3) : .milliseconds(250) }
 
         @discardableResult
         func check(now: ContinuousClock.Instant) throws -> Duration {
             try Task.checkCancellation()
             let remaining = now.duration(to: startedAt.advanced(by: maximumAge))
-            guard !state.withLock({ $0.cancelled }), hold?.isActive != false, remaining > .zero else {
+            guard !state.withLock({ $0.cancelled }), lifetime?.isActive != false, remaining > .zero else {
                 throw RemoteSessionPreWriteDrop()
             }
             return remaining
@@ -129,19 +134,18 @@ final class RemoteSessionWriteQueue: Sendable {
     var hasWork: Bool { state.withLock { $0.draining } }
 
     func append(
-        scope: Scope, hold: RemoteCommandHold?, startedAt: ContinuousClock.Instant,
+        scope: Scope, lifetime: RemoteInputLifetime?, startedAt: ContinuousClock.Instant,
         run: @escaping @Sendable (Entry) async throws -> Void,
         completion: @escaping @Sendable (Result<Void, Error>) -> Void
     ) -> (entry: Entry, startDrain: Bool)? {
         state.withLock {
             guard $0.scope == scope else { return nil }
-            if let hold {
-                guard hold.isActive, $0.pendingRepeats[hold.id] == nil else { return nil }
-            }
+            guard lifetime?.isActive != false else { return nil }
+            if let id = lifetime?.repeatID, $0.pendingRepeats[id] != nil { return nil }
             $0.sequence += 1
-            if let hold { $0.pendingRepeats[hold.id] = $0.sequence }
+            if let id = lifetime?.repeatID { $0.pendingRepeats[id] = $0.sequence }
             let entry = Entry(
-                sequence: $0.sequence, scope: scope, hold: hold, startedAt: startedAt, run: run,
+                sequence: $0.sequence, scope: scope, lifetime: lifetime, startedAt: startedAt, run: run,
                 completion: completion)
             $0.waiting.append(entry)
             let startDrain = !$0.draining
@@ -197,8 +201,8 @@ final class RemoteSessionWriteQueue: Sendable {
 
     private static func clearRepeatSlot(for entry: Entry, in state: inout State) {
         // Once a repeat starts writing, a newer tick can own this hold's pending slot.
-        if let hold = entry.hold, state.pendingRepeats[hold.id] == entry.sequence {
-            state.pendingRepeats[hold.id] = nil
+        if let id = entry.lifetime?.repeatID, state.pendingRepeats[id] == entry.sequence {
+            state.pendingRepeats[id] = nil
         }
     }
 

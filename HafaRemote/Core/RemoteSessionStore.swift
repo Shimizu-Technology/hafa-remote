@@ -236,14 +236,17 @@ final class RemoteSessionStore {
         }
     }
 
+    @discardableResult
     func submitInput(
-        _ command: RemoteCommand, hold: RemoteCommandHold?, scope: RemoteSessionWriteQueue.Scope?
-    ) {
-        guard let scope, scope == writeScope, connectedTV?.stableDeviceKey == scope.deviceKey else { return }
+        _ command: RemoteCommand, lifetime: RemoteInputLifetime?, scope: RemoteSessionWriteQueue.Scope?
+    ) -> Bool {
+        guard let scope, scope == writeScope, connectedTV?.stableDeviceKey == scope.deviceKey else {
+            return false
+        }
         let startedAt = ContinuousClock.now
         let diagnosticScope = diagnosticDeviceKey
         let collection = diagnostics.captureCollection()
-        controller.submitInput(command, scope: scope, hold: hold, startedAt: startedAt) {
+        return controller.submitInput(command, scope: scope, lifetime: lifetime) {
             [weak self] result in
             Task { @MainActor in
                 switch result {

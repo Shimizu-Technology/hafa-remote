@@ -625,7 +625,7 @@ struct RemoteControlView: View {
         .frame(maxWidth: .infinity)
     }
 
-    private func handleControlInput(_ command: RemoteCommand, hold: RemoteCommandHold?) {
+    private func handleControlInput(_ command: RemoteCommand, hold: RemoteInputLifetime?) {
         if let submitCommand {
             submitCommand(command, hold)
         } else {

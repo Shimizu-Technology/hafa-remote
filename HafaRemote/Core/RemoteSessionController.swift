@@ -406,11 +406,13 @@ actor RemoteSessionController {
     /// Called synchronously by a UI activation, before creating any command task.
     @discardableResult
     nonisolated func submitInput(
-        _ command: RemoteCommand, scope: RemoteSessionWriteQueue.Scope, hold: RemoteCommandHold? = nil,
+        _ command: RemoteCommand, scope: RemoteSessionWriteQueue.Scope, lifetime: RemoteInputLifetime? = nil,
         startedAt: ContinuousClock.Instant? = nil,
         completion: @escaping @Sendable (Result<Void, Error>) -> Void = { _ in }
     ) -> Bool {
-        enqueue(scope: scope, hold: hold, startedAt: startedAt ?? commandNow(), completion: completion) {
+        enqueue(
+            scope: scope, lifetime: lifetime, startedAt: startedAt ?? commandNow(), completion: completion
+        ) {
             [weak self] entry in
             guard let self else { throw CancellationError() }
             try await self.writeCommand(command, entry: entry)
@@ -418,14 +420,14 @@ actor RemoteSessionController {
     }
 
     private nonisolated func enqueue(
-        scope: RemoteSessionWriteQueue.Scope, hold: RemoteCommandHold? = nil,
+        scope: RemoteSessionWriteQueue.Scope, lifetime: RemoteInputLifetime? = nil,
         startedAt: ContinuousClock.Instant,
         completion: @escaping @Sendable (Result<Void, Error>) -> Void = { _ in },
         _ run: @escaping @Sendable (RemoteSessionWriteQueue.Entry) async throws -> Void
     ) -> RemoteSessionWriteQueue.Entry? {
         guard
             let admission = writeQueue.append(
-                scope: scope, hold: hold, startedAt: startedAt, run: run, completion: completion)
+                scope: scope, lifetime: lifetime, startedAt: startedAt, run: run, completion: completion)
         else { return nil }
         if admission.startDrain { Task { await drainWrites() } }
         return admission.entry

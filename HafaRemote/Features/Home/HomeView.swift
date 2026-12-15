@@ -64,9 +64,9 @@ struct HomeView: View {
                     },
                     showTVs: { isShowingMyTVs = true },
                     inputConnectionID: writeScope?.connectionID,
-                    submitCommand: { command, hold in
+                    submitCommand: { command, lifetime in
                         guard isPresentedTVConnected else { return }
-                        session.submitInput(command, hold: hold, scope: writeScope)
+                        session.submitInput(command, lifetime: lifetime, scope: writeScope)
                     }
                 ) { command in
                     guard isPresentedTVConnected, session.connectedTV?.stableDeviceKey == tv.stableDeviceKey
