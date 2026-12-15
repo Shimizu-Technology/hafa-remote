@@ -336,13 +336,25 @@ struct RemoteConveniencesView: View {
 
 struct RemoteSwipeControl: View {
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let isEnabled: Bool
     let action: @MainActor @Sendable (RemoteCommand) async -> Void
     @State private var commandTask: Task<Void, Never>?
+    /// Bumped by `stop()`; every queued move checks it, so stopping cancels the whole queue.
+    @State private var generation = 0
+    @State private var dragProgress = RemoteSwipeProgress()
+    /// True for the whole life of one touch, and reset by SwiftUI even when the system cancels it.
+    @GestureState private var isTouching = false
+    /// Set when the remote stops mid-touch; the rest of that touch is ignored.
+    @State private var ignoresCurrentTouch = false
+    @State private var stepCount = 0
+
     var body: some View {
-        RoundedRectangle(cornerRadius: 28)
+        // A circle matches the direction pad and leaves the corner free for the mode switch.
+        Circle()
             .fill(HafaTheme.surface)
+            .overlay {
+                Circle().strokeBorder(HafaTheme.controlBorder, lineWidth: 1)
+            }
             .overlay {
                 VStack(spacing: 12) {
                     Image(systemName: "hand.draw").font(.title)
@@ -351,54 +363,88 @@ struct RemoteSwipeControl: View {
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                .foregroundStyle(HafaTheme.primaryText)
-                .padding()
+                .foregroundStyle(HafaTheme.secondaryText)
+                .padding(40)
             }
-            .frame(minHeight: dynamicTypeSize.isAccessibilitySize ? 320 : 210)
-            .contentShape(RoundedRectangle(cornerRadius: 28))
+            .aspectRatio(1, contentMode: .fit)
+            .contentShape(Circle())
+            // One gesture tracks the touch from finger-down, so stopping mid-touch (disconnect,
+            // background) ignores the rest of it, whether it turns into a drag or a tap.
             .gesture(
-                DragGesture(minimumDistance: 10).onEnded { value in
-                    if let command = RemoteSwipeMapping.command(
-                        horizontal: value.translation.width, vertical: value.translation.height)
-                    {
-                        send(command)
+                DragGesture(minimumDistance: 0)
+                    .updating($isTouching) { _, touching, _ in touching = true }
+                    .onChanged { value in
+                        guard isEnabled, !ignoresCurrentTouch else { return }
+                        for command in dragProgress.advance(
+                            horizontal: value.translation.width, vertical: value.translation.height)
+                        {
+                            send(command)
+                        }
                     }
-                }
+                    .onEnded { value in
+                        guard isEnabled, !ignoresCurrentTouch else { return }
+                        // A tap is judged over the whole touch, so a swipe that returns near
+                        // its start never also selects.
+                        let wasTap =
+                            dragProgress.isTap
+                            && max(abs(value.translation.width), abs(value.translation.height)) < 10
+                        let moves = dragProgress.finish(
+                            horizontal: value.translation.width, vertical: value.translation.height)
+                        if wasTap {
+                            send(.select)
+                        }
+                        for command in moves { send(command) }
+                    }
             )
-            .simultaneousGesture(TapGesture().onEnded { send(.select) })
+            .onChange(of: isTouching) { _, touching in
+                // Every touch, finished or cancelled, starts the next one from zero.
+                if !touching {
+                    dragProgress = RemoteSwipeProgress()
+                    ignoresCurrentTouch = false
+                }
+            }
+            .sensoryFeedback(.selection, trigger: stepCount)
             .opacity(isEnabled ? 1 : 0.4)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Swipe navigation")
-            .accessibilityHint("Use Buttons for individual accessible direction controls.")
-            .accessibilityAction(named: "Up") { send(.up) }
-            .accessibilityAction(named: "Down") { send(.down) }
-            .accessibilityAction(named: "Left") { send(.left) }
-            .accessibilityAction(named: "Right") { send(.right) }
-            .accessibilityAction(named: "Select") { send(.select) }
+            .accessibilityHint("Use direction buttons for individual accessible direction controls.")
+            .accessibilityActions {
+                // Offline, VoiceOver hears a dimmed control instead of actions that do nothing.
+                if isEnabled {
+                    Button("Up") { send(.up) }
+                    Button("Down") { send(.down) }
+                    Button("Left") { send(.left) }
+                    Button("Right") { send(.right) }
+                    Button("Select") { send(.select) }
+                }
+            }
+            .accessibilityValue(isEnabled ? "" : "Unavailable")
             .accessibilityIdentifier("remoteSwipeControl")
-            .onDisappear {
-                commandTask?.cancel()
-                commandTask = nil
-            }
-            .onChange(of: isEnabled) { _, enabled in
-                if !enabled {
-                    commandTask?.cancel()
-                    commandTask = nil
-                }
-            }
+            .onDisappear { stop() }
+            .onChange(of: isEnabled) { _, _ in stop() }
             .onChange(of: scenePhase) { _, phase in
-                if phase != .active {
-                    commandTask?.cancel()
-                    commandTask = nil
-                }
+                if phase != .active { stop() }
             }
     }
+
+    /// Queues each move behind the previous one so a fast swipe never reorders or drops steps.
     private func send(_ command: RemoteCommand) {
         guard isEnabled, scenePhase == .active else { return }
-        commandTask?.cancel()
+        stepCount += 1
+        let previous = commandTask
+        let queuedGeneration = generation
         commandTask = Task { @MainActor in
-            guard !Task.isCancelled else { return }
+            await previous?.value
+            guard !Task.isCancelled, generation == queuedGeneration else { return }
             await action(command)
         }
+    }
+
+    private func stop() {
+        generation += 1
+        commandTask?.cancel()
+        commandTask = nil
+        dragProgress = RemoteSwipeProgress()
+        if isTouching { ignoresCurrentTouch = true }
     }
 }

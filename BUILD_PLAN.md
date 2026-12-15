@@ -6,6 +6,37 @@
 **Current status:** HR-041 through HR-048 are merged. Version 1.0 build 8 passed the exact merged gate, native archive/export/upload, and Apple processing; it is available to Leon through his existing internal group. On October 8, Leon requested a Samsung-focused public App Store release and confirmed Samsung works for him; Sony and Vizio remain in testing.
 **Current execution frontier:** HR-049 is merged as `82432eb3`; HR-050 app-source preparation is merged as `592f997`, with both audience gates and the exact support disclosure/store packet. Website retention/publication remains an external condition. HR-051 selects 1.0 (9) from the authenticated 23:29 unused-number read and prepares exact merged public native delivery; that number is rechecked before packaging/upload. Leon now explicitly authorizes the Samsung App Store submission and reports almost all controls working. HR-050 finalizes the coordinated packet and truthful support/privacy facts under the scoped [release decision](docs/HR-050-SAMSUNG-SUBMISSION-DECISION.md); HR-051 delivers the next live-verified unused public candidate. The owner confirmed internal build 1.0 (8) on Samsung Q70AA; unknown firmware, optional controls and numerical soak results are not fabricated.
 
+## Best-remote cycle (December 2026)
+
+On December 15, 2026 Leon asked for Hafa Remote to become the most consistent, reliable, intuitive and modern remote app, and left the judgment to the agents. Three independent reviews ran first: Opus (hands-on simulator review), Codex (engineering reliability, with upstream comparisons) and Gemini (product, interaction design and the competitive landscape). Their reports agreed on the order below. Each ticket is a separate PR through the normal gate and review. TestFlight upload and App Review resubmission still need Leon's authorization.
+
+The competitive position stays the same: no ad, account, subscription or cloud hop. The gap the reviews found was immediacy, layout stability, tactile craft and recovery speed.
+
+| Ticket | Outcome | Source |
+|---|---|---|
+| HR-058 | The remote fits on one screen: circular pad, Back/Home under it, volume rocker near the thumb, TV switcher in the header, no layout jump during a routine reconnect, remembered continuous swipe pad | All three reviews |
+| HR-059 | The offline demo uses the real remote, so App Review and store images show the actual design; refresh the store images | Opus, Gemini |
+| HR-060 | **P0.** A discovered Samsung TV is bound to the REST identity seen during discovery; a different TV at that address is never paired, read from Keychain or relabeled | Codex |
+| HR-061 | Backgrounding cancels a foreground reconnect immediately; a closed or silent socket stops looking connected within seconds | Codex |
+| HR-062 | Commands keep tap order; a held button stops when released; optional catalog reads never block or expire ordinary keys | Codex |
+| HR-063 | Saved-TV rediscovery runs inside the reconnect attempt, including older manual pairings; cold launch reaches the first command sooner | Codex |
+| HR-064 | The keyboard opens when the TV focuses a text field and types as you go, with OK and Back in the sheet | Opus, Gemini |
+| HR-065 | More Controls: phone-order number pad, section-scoped loading, favorite apps on the remote | Opus, Gemini |
+| HR-066 | TV-reported timeout and refusal get their own recovery; power-on waits for screen power where the TV reports it; late retry after reconnect attempts run out | Codex |
+| HR-067 | Internal: Sony protocol liveness and Vizio authenticated readiness | Codex |
+
+**Decisions for Leon, not scheduled:** an opt-in Lock Screen / Dynamic Island mini-remote and interactive Control Center controls (both outside the version-one PRD), Shortcuts intents, broadcast Wake-on-LAN or SSDP discovery (each needs Apple's multicast entitlement and hardware evidence), and Press/Release holds across models. Taking over the iPhone's volume buttons is ruled out: App Review Guideline 2.5.9 forbids changing standard switch behavior.
+
+### HR-058 — Fit the remote on one screen
+
+- [x] Circular four-way pad with wedge hit areas and a center OK; Back, Home, Keyboard and More under it; playback; volume rocker and Mute at the bottom.
+- [x] The TV name in the navigation bar opens My TVs; power moves to the bar; "Connected" no longer adds "TV power unknown".
+- [x] A routine reconnect stays a header status for three seconds before recovery actions appear.
+- [x] Touch-down haptic; continuous, ordered, remembered swipe pad.
+- [x] Fits without scrolling at standard text sizes from iPhone SE to Pro Max; larger text steps the pad down before scrolling.
+
+**Acceptance:** [HR-058](docs/HR-058-ONE-SCREEN-REMOTE.md).
+
 ## Samsung App Store 1.0 cycle
 
 ### App Review response (October 30 rejection)

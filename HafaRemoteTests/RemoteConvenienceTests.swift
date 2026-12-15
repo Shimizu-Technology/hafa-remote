@@ -348,6 +348,85 @@ struct RemoteConvenienceTests {
             address: try .init(documentationAddressForTesting: "192.0.2.10"), modelName: "Synthetic Sony",
             firmwareVersion: nil, powerState: .on)
     }
+    @Test("A continuous drag sends one move per step while the finger is down")
+    func continuousSwipeProgress() {
+        var progress = RemoteSwipeProgress()
+        #expect(progress.advance(horizontal: 40, vertical: 2).isEmpty)
+        #expect(progress.advance(horizontal: 60, vertical: 4) == [.right])
+        #expect(progress.advance(horizontal: 100, vertical: 4).isEmpty)
+        #expect(progress.advance(horizontal: 300, vertical: 10) == [.right, .right, .right, .right])
+        // Changing direction mid-drag measures from the last step, not the start.
+        #expect(progress.advance(horizontal: 300, vertical: -60) == [.up])
+        // A drag that already moved does not add a flick when it ends.
+        #expect(progress.finish(horizontal: 300, vertical: -60).isEmpty)
+        #expect(progress == RemoteSwipeProgress())
+    }
+
+    @Test("Only a touch that never travelled is a tap")
+    func tapIsJudgedOverTheWholeTouch() {
+        var tap = RemoteSwipeProgress()
+        #expect(tap.advance(horizontal: 3, vertical: -2).isEmpty)
+        #expect(tap.isTap)
+
+        // Right 60 pt, then back to 4 pt from the start: one Right, and no Select.
+        var returned = RemoteSwipeProgress()
+        #expect(returned.advance(horizontal: 60, vertical: 0) == [.right])
+        #expect(returned.advance(horizontal: 4, vertical: 0).isEmpty)
+        #expect(!returned.isTap)
+
+        // Out 20 pt and back without a step is not a tap either.
+        var wobble = RemoteSwipeProgress()
+        _ = wobble.advance(horizontal: 20, vertical: 0)
+        _ = wobble.advance(horizontal: 2, vertical: 0)
+        #expect(!wobble.isTap)
+    }
+
+    @Test("A curved horizontal drag never turns its drift into a vertical move")
+    func curvedSwipeDoesNotDrift() {
+        var progress = RemoteSwipeProgress()
+        var commands: [RemoteCommand] = []
+        for point in [(60.0, 20.0), (120, 40), (180, 60), (200, 66), (210, 70), (240, 80)] {
+            commands += progress.advance(horizontal: point.0, vertical: point.1)
+        }
+        #expect(commands == [.right, .right, .right, .right])
+    }
+
+    @Test("A held control ticks for its repeats; a new press starts over")
+    func repeatFeedbackTicks() {
+        var feedback = RemoteRepeatFeedback()
+        feedback.pressChanged(true)
+        feedback.recordSend()
+        #expect(feedback.ticks == 0)
+        feedback.recordSend()
+        feedback.recordSend()
+        #expect(feedback.ticks == 2)
+        feedback.pressChanged(false)
+        // Two quick separate taps: each is a new press, so neither ticks.
+        feedback.pressChanged(true)
+        feedback.pressChanged(false)
+        feedback.recordSend()
+        feedback.pressChanged(true)
+        feedback.pressChanged(false)
+        feedback.recordSend()
+        #expect(feedback.ticks == 2)
+    }
+
+    @Test("A short flick still moves once, and runaway input is bounded")
+    func swipeFlickAndBound() {
+        var flick = RemoteSwipeProgress()
+        #expect(flick.advance(horizontal: 0, vertical: 30).isEmpty)
+        #expect(flick.finish(horizontal: 0, vertical: 30) == [.down])
+
+        // The release sample can complete one more step after the last change.
+        var lastStep = RemoteSwipeProgress()
+        #expect(lastStep.advance(horizontal: 110, vertical: 0) == [.right])
+        #expect(lastStep.finish(horizontal: 114, vertical: 0) == [.right])
+
+        var runaway = RemoteSwipeProgress()
+        #expect(runaway.advance(horizontal: 10_000, vertical: 0).count == 8)
+        #expect(runaway.advance(horizontal: .infinity, vertical: 0).isEmpty)
+    }
+
     @Test("Swipes produce one dominant-axis D-pad action and reject jitter")
     func swipeMapping() {
         #expect(RemoteSwipeMapping.command(horizontal: 30, vertical: 3) == .right)

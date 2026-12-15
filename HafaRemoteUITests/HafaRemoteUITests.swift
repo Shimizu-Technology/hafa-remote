@@ -25,14 +25,15 @@ final class HafaRemoteUITests: XCTestCase {
         let error = app.staticTexts["setupErrorMessage"]
         XCTAssertTrue(error.exists)
         XCTAssertTrue(error.label.contains("A different TV is using the remembered address"))
-        XCTAssertFalse(app.staticTexts["remoteTVName"].exists)
+        XCTAssertFalse(app.buttons["myTVsButton"].exists)
         recovery.tap()
 
         XCTAssertTrue(error.waitForNonExistence(timeout: 5))
         for _ in 0..<4 where !candidate.isHittable { panSetupGutter(in: app, upward: false) }
         XCTAssertTrue(candidate.isHittable)
         candidate.tap()
-        let remoteName = app.staticTexts["remoteTVName"]
+        // The TV name in the remote's header is also the switcher.
+        let remoteName = app.buttons["myTVsButton"]
         XCTAssertTrue(remoteName.waitForExistence(timeout: 5))
         XCTAssertEqual(remoteName.label, "Living Room TV")
     }
@@ -482,7 +483,7 @@ final class HafaRemoteUITests: XCTestCase {
 
         let connectionStatus = app.staticTexts["remoteConnectionStatus"]
         XCTAssertTrue(connectionStatus.waitForExistence(timeout: 5))
-        XCTAssertEqual(connectionStatus.label, "Connected • TV power unknown")
+        XCTAssertEqual(connectionStatus.label, "Connected")
         XCTAssertFalse(app.buttons["remote-keyboard"].exists)
     }
 
@@ -515,7 +516,7 @@ final class HafaRemoteUITests: XCTestCase {
 
         let connectionStatus = app.staticTexts["remoteConnectionStatus"]
         XCTAssertTrue(connectionStatus.waitForExistence(timeout: 5))
-        XCTAssertEqual(connectionStatus.label, "Connected • TV power unknown")
+        XCTAssertEqual(connectionStatus.label, "Connected")
         XCTAssertFalse(app.buttons["remote-keyboard"].exists)
     }
 
@@ -563,12 +564,22 @@ final class HafaRemoteUITests: XCTestCase {
         app.launchArguments.append("-ui-testing-saved-tvs")
         app.launch()
 
-        let tvName = app.staticTexts["remoteTVName"]
+        // The TV name in the header is also the switcher.
+        let tvName = app.buttons["myTVsButton"]
         XCTAssertTrue(tvName.waitForExistence(timeout: 5))
         XCTAssertEqual(tvName.label, "Living Room TV")
+        XCTAssertGreaterThanOrEqual(tvName.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(tvName.frame.height, 44)
+        // Both the name line and the status line open the switcher.
+        for line in [0.2, 0.85] {
+            tvName.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: line)).tap()
+            XCTAssertTrue(app.navigationBars["My TVs"].waitForExistence(timeout: 5))
+            app.buttons["Done"].tap()
+            XCTAssertTrue(app.navigationBars["My TVs"].waitForNonExistence(timeout: 5))
+        }
         let status = app.staticTexts["remoteConnectionStatus"]
         expectation(
-            for: NSPredicate(format: "label == 'Connected • TV power unknown'"), evaluatedWith: status)
+            for: NSPredicate(format: "label == 'Connected'"), evaluatedWith: status)
         waitForExpectations(timeout: 15)
 
         let myTVs = app.buttons["myTVsButton"]
@@ -582,9 +593,10 @@ final class HafaRemoteUITests: XCTestCase {
 
         expectation(for: NSPredicate(format: "label == 'Connecting'"), evaluatedWith: status)
         waitForExpectations(timeout: 5)
-        XCTAssertTrue(app.staticTexts["Side Door TV"].waitForExistence(timeout: 5))
+        expectation(for: NSPredicate(format: "label == 'Side Door TV'"), evaluatedWith: tvName)
+        waitForExpectations(timeout: 5)
         expectation(
-            for: NSPredicate(format: "label == 'Connected • TV power unknown'"), evaluatedWith: status)
+            for: NSPredicate(format: "label == 'Connected'"), evaluatedWith: status)
         waitForExpectations(timeout: 15)
     }
 
@@ -599,7 +611,7 @@ final class HafaRemoteUITests: XCTestCase {
         let status = app.staticTexts["remoteConnectionStatus"]
         XCTAssertTrue(status.waitForExistence(timeout: 5))
         expectation(
-            for: NSPredicate(format: "label == 'Connected • TV power unknown'"), evaluatedWith: status)
+            for: NSPredicate(format: "label == 'Connected'"), evaluatedWith: status)
         waitForExpectations(timeout: 15)
         let completedConnections = app.staticTexts["savedTVCompletedConnections"]
         XCTAssertTrue(completedConnections.waitForExistence(timeout: 5))
@@ -611,12 +623,33 @@ final class HafaRemoteUITests: XCTestCase {
                 || app.wait(for: .runningBackgroundSuspended, timeout: 3),
             "Home must background the app, whether iOS has suspended it yet or not"
         )
+        let activationStarted = Date()
         app.activate()
+        let activationDuration = Date().timeIntervalSince(activationStarted)
 
         let recovery = app.descendants(matching: .any)["automaticReconnectStatus"]
-        // activate() can wait for UI idleness until a quick reconnect finishes.
-        // Verify recovery completes and control returns, rather than requiring
-        // a transient banner to remain visible after activation.
+        // This fixture's reconnect takes six seconds, longer than the three-second quiet window.
+        // Returning must start a fresh window: no recovery card in the first moments back, even
+        // though the session went offline in the background. Only measurable when activation
+        // itself returned quickly.
+        if activationDuration < 1 {
+            let quietUntil = activationStarted.addingTimeInterval(2)
+            while Date() < quietUntil {
+                XCTAssertFalse(
+                    app.buttons["retryConnectionButton"].exists, "Recovery appeared at once after returning")
+                XCTAssertFalse(recovery.exists, "Recovery appeared at once after returning")
+                RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+            }
+            // The window is real, not a hidden card: recovery shows once the reconnect is slow.
+            XCTAssertTrue(
+                recovery.waitForExistence(timeout: 4), "Recovery never appeared for a slow reconnect")
+        } else {
+            let skipped = XCTAttachment(
+                string:
+                    "Activation took \(activationDuration) s; quiet-window timing not measurable on this run")
+            skipped.lifetime = .keepAlways
+            add(skipped)
+        }
         XCTAssertTrue(recovery.waitForNonExistence(timeout: 10))
         expectation(
             for: NSPredicate(format: "label == '2'"),
@@ -624,7 +657,7 @@ final class HafaRemoteUITests: XCTestCase {
         )
         waitForExpectations(timeout: 10)
         expectation(
-            for: NSPredicate(format: "label == 'Connected • TV power unknown'"), evaluatedWith: status)
+            for: NSPredicate(format: "label == 'Connected'"), evaluatedWith: status)
         waitForExpectations(timeout: 5)
         let select = app.buttons["remote-select"]
         XCTAssertTrue(select.waitForExistence(timeout: 5))
@@ -682,7 +715,7 @@ final class HafaRemoteUITests: XCTestCase {
         wait(for: [removed], timeout: 5)
         XCTAssertTrue(app.buttons["myTVRow-samsung:fixture-samsung"].exists)
         app.buttons["Done"].tap()
-        XCTAssertTrue(app.staticTexts["Connected • TV power unknown"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Connected"].waitForExistence(timeout: 5))
     }
 
     /// Forgetting the active TV skips malformed records and connects a usable fallback.
@@ -703,10 +736,12 @@ final class HafaRemoteUITests: XCTestCase {
         let sonyRow = app.buttons["myTVRow-sony:fixture-sony"]
         XCTAssertTrue(sonyRow.waitForExistence(timeout: 5))
         app.buttons["Done"].tap()
-        XCTAssertTrue(app.staticTexts["Side Door TV"].waitForExistence(timeout: 5))
+        expectation(
+            for: NSPredicate(format: "label == 'Side Door TV'"), evaluatedWith: app.buttons["myTVsButton"])
+        waitForExpectations(timeout: 5)
         let status = app.staticTexts["remoteConnectionStatus"]
         expectation(
-            for: NSPredicate(format: "label == 'Connected • TV power unknown'"), evaluatedWith: status)
+            for: NSPredicate(format: "label == 'Connected'"), evaluatedWith: status)
         waitForExpectations(timeout: 15)
     }
 
@@ -813,7 +848,7 @@ final class HafaRemoteUITests: XCTestCase {
                     "Expected either first-run setup or an already paired Q70AA."
                 )
                 XCTAssertTrue(
-                    ["Connected", "Connected • TV power unknown"].contains(existingConnection.label),
+                    existingConnection.label == "Connected",
                     "Expected a connected session; protocol power evidence may be unavailable."
                 )
                 let myTVs = app.buttons["myTVsButton"]
@@ -852,7 +887,7 @@ final class HafaRemoteUITests: XCTestCase {
                 "Expected physical approval to open the connected remote."
             )
             XCTAssertTrue(
-                ["Connected", "Connected • TV power unknown"].contains(connectionStatus.label),
+                connectionStatus.label == "Connected",
                 "Expected a connected session; protocol power evidence may be unavailable."
             )
 
@@ -871,7 +906,7 @@ final class HafaRemoteUITests: XCTestCase {
                 "Expected the saved pairing to restore after relaunch."
             )
             XCTAssertTrue(
-                ["Connected", "Connected • TV power unknown"].contains(restoredStatus.label),
+                restoredStatus.label == "Connected",
                 "Expected a restored connected session; protocol power evidence may be unavailable."
             )
             let restoredSelect = app.buttons["remote-select"]
@@ -917,6 +952,70 @@ final class HafaRemoteUITests: XCTestCase {
         let commandOutput = app.staticTexts["lastRemoteCommand"]
         XCTAssertTrue(commandOutput.waitForExistence(timeout: 5))
         XCTAssertEqual(commandOutput.label, "select")
+    }
+
+    /// At standard text sizes every everyday control is on screen at once, with no scrolling.
+    @MainActor
+    func testEverydayRemoteFitsWithoutScrolling() throws {
+        let app = launchRemoteHarness()
+        XCTAssertTrue(app.buttons["remote-select"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.scrollViews.count, 0, "The remote should only scroll as a fallback")
+        // The connection state is drawn as text, not only as an icon (toolbars default to icons).
+        XCTAssertGreaterThan(app.staticTexts["remoteConnectionStatus"].frame.width, 40)
+        let barBottom = app.navigationBars.firstMatch.frame.maxY
+        for identifier in [
+            "remote-up", "remote-left", "remote-select", "remote-right", "remote-down", "remote-back",
+            "remote-home", "remote-keyboard", "remote-rewind", "remote-play", "remote-pause",
+            "remote-fastForward", "remote-volumeDown", "remote-volumeUp", "remote-mute", "remoteMoreControls",
+        ] {
+            let control = app.buttons[identifier]
+            XCTAssertTrue(control.exists, identifier)
+            XCTAssertTrue(control.isHittable, identifier)
+            XCTAssertGreaterThanOrEqual(control.frame.minY, barBottom, identifier)
+            XCTAssertLessThanOrEqual(control.frame.maxY, app.frame.maxY, identifier)
+            XCTAssertGreaterThanOrEqual(control.frame.width, 44, identifier)
+            XCTAssertGreaterThanOrEqual(control.frame.height, 44, identifier)
+        }
+        // Each half of the volume rocker takes the whole half, not a square in its middle.
+        let volumeUp = app.buttons["remote-volumeUp"]
+        XCTAssertGreaterThan(volumeUp.frame.width, 100)
+        let commandOutput = app.staticTexts["lastRemoteCommand"]
+        for (button, expected) in [(app.buttons["remote-volumeDown"], "volumeDown"), (volumeUp, "volumeUp")] {
+            for edge in [0.08, 0.92] {
+                app.buttons["remote-mute"].tap()
+                button.coordinate(withNormalizedOffset: CGVector(dx: edge, dy: 0.5)).tap()
+                let delivered = expectation(
+                    for: NSPredicate(format: "label == %@", expected), evaluatedWith: commandOutput)
+                wait(for: [delivered], timeout: 5)
+            }
+        }
+    }
+
+    /// Each quarter of the circular pad, including its diagonal edges, sends its own direction.
+    @MainActor
+    func testCircularPadWedgesSendTheirDirections() throws {
+        let app = launchRemoteHarness()
+        let pad = app.otherElements["remoteNavigationGroup"]
+        XCTAssertTrue(pad.waitForExistence(timeout: 5))
+        let commandOutput = app.staticTexts["lastRemoteCommand"]
+        let taps: [(CGVector, String)] = [
+            (CGVector(dx: 0.5, dy: 0.12), "up"),
+            (CGVector(dx: 0.88, dy: 0.5), "right"),
+            (CGVector(dx: 0.5, dy: 0.88), "down"),
+            (CGVector(dx: 0.12, dy: 0.5), "left"),
+            (CGVector(dx: 0.5, dy: 0.5), "select"),
+            // Near the up/left boundary, closer to up.
+            (CGVector(dx: 0.32, dy: 0.2), "up"),
+            // Near the down/right boundary, closer to right.
+            (CGVector(dx: 0.82, dy: 0.66), "right"),
+        ]
+        for (offset, expected) in taps {
+            app.buttons["remote-mute"].tap()
+            pad.coordinate(withNormalizedOffset: offset).tap()
+            let delivered = expectation(
+                for: NSPredicate(format: "label == %@", expected), evaluatedWith: commandOutput)
+            wait(for: [delivered], timeout: 5)
+        }
     }
 
     /// Power is destructive and must never send from an accidental tap.
@@ -990,7 +1089,8 @@ final class HafaRemoteUITests: XCTestCase {
         XCTAssertTrue(keyboard.isEnabled)
     }
 
-    /// Large-text volume actions form an aligned column and keep their semantic dispatch.
+    /// At the largest text size the volume rocker and Mute stay reachable, in order, on screen,
+    /// and keep their semantic dispatch.
     @MainActor
     func testLargestDynamicTypeVolumeActionsRemainAlignedAndReachable() throws {
         let app = makeApplication(contentSizeCategory: "UICTContentSizeCategoryAccessibilityXXXL")
@@ -998,8 +1098,8 @@ final class HafaRemoteUITests: XCTestCase {
         app.launch()
         XCTAssertTrue(app.staticTexts["currentDynamicTypeSize"].waitForExistence(timeout: 5))
         XCTAssertEqual(app.staticTexts["currentDynamicTypeSize"].label, "accessibility5")
-        var columnX: CGFloat?
-        for command in ["volumeDown", "mute", "volumeUp"] {
+        var previousMidX: CGFloat?
+        for command in ["volumeDown", "volumeUp", "mute"] {
             let button = app.buttons["remote-\(command)"]
             XCTAssertTrue(button.waitForExistence(timeout: 5))
             for _ in 0..<12 {
@@ -1030,11 +1130,10 @@ final class HafaRemoteUITests: XCTestCase {
             XCTAssertGreaterThanOrEqual(button.frame.height, 44)
             XCTAssertGreaterThanOrEqual(button.frame.minX, app.frame.minX)
             XCTAssertLessThanOrEqual(button.frame.maxX, app.frame.maxX)
-            if let columnX {
-                XCTAssertEqual(button.frame.midX, columnX, accuracy: 1)
-            } else {
-                columnX = button.frame.midX
+            if let previousMidX {
+                XCTAssertGreaterThan(button.frame.midX, previousMidX)
             }
+            previousMidX = button.frame.midX
             button.tap()
             let dispatched = expectation(
                 for: NSPredicate(format: "label == %@", command),
@@ -1128,8 +1227,9 @@ final class HafaRemoteUITests: XCTestCase {
         XCTAssertTrue(keyboard.exists)
         XCTAssertFalse(keyboard.isEnabled)
 
+        // Recovery appears after the quiet reconnect window.
         let retry = app.buttons["retryConnectionButton"]
-        XCTAssertTrue(retry.waitForExistence(timeout: 5))
+        XCTAssertTrue(retry.waitForExistence(timeout: 8))
         retry.tap()
         let retryRecorded = expectation(
             for: NSPredicate(format: "label == %@", "retry"),
@@ -1185,7 +1285,11 @@ final class HafaRemoteUITests: XCTestCase {
         let power = app.buttons["remote-powerOn"]
         XCTAssertTrue(power.waitForExistence(timeout: 5))
         XCTAssertTrue(power.isEnabled)
-        XCTAssertTrue(app.buttons["retryConnectionButton"].isEnabled)
+        // A routine reconnect stays a header status at first, so the remote does not jump;
+        // manual recovery appears once the reconnect is slow.
+        let retry = app.buttons["retryConnectionButton"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 8))
+        XCTAssertTrue(retry.isEnabled)
         XCTAssertTrue(app.buttons["remoteTVSetupButton"].isEnabled)
         power.tap()
         let delivered = expectation(
