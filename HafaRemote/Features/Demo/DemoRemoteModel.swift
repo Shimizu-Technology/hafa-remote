@@ -11,12 +11,14 @@ final class DemoRemoteModel {
         .navigation, .volume, .mute, .playback, .textInput, .powerOn, .powerOff,
     ]
     let tiles = ["Watch", "Listen", "Explore", "Relax", "Favorites", "Settings"]
+    /// The preview lays tiles out in rows of this many, so Up and Down move by a row.
+    static let columns = 3
     private(set) var isPoweredOn = true
     private(set) var volume = 20
     private(set) var isMuted = false
     private(set) var isPlaying = false
     private(set) var focusedTile = 0
-    private(set) var activity = "Try the remote below. No TV is connected."
+    private(set) var activity = "Try the remote below. Nothing is sent to a TV."
     private(set) var textCharacterCount = 0
 
     func send(_ command: RemoteCommand) {
@@ -31,8 +33,9 @@ final class DemoRemoteModel {
             isPoweredOn = false
             isPlaying = false
             activity = "Demo screen turned off."
-        case .up: focusedTile = max(0, focusedTile - 2)
-        case .down: focusedTile = min(tiles.count - 1, focusedTile + 2)
+        // Up and Down stay in the column and stop at the grid's edge.
+        case .up: if focusedTile - Self.columns >= 0 { focusedTile -= Self.columns }
+        case .down: if focusedTile + Self.columns < tiles.count { focusedTile += Self.columns }
         case .left: focusedTile = max(0, focusedTile - 1)
         case .right: focusedTile = min(tiles.count - 1, focusedTile + 1)
         case .select: activity = "Opened \(tiles[focusedTile]) in the demo."

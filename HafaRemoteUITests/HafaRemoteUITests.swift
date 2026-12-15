@@ -1311,7 +1311,7 @@ final class HafaRemoteUITests: XCTestCase {
         XCTAssertFalse(app.buttons["submitVizioPairingCodeButton"].exists)
         let volume = app.staticTexts["demoVolumeState"]
         XCTAssertTrue(volume.label.contains("20"))
-        let louder = app.buttons["demo-volumeUp"]
+        let louder = app.buttons["remote-volumeUp"]
         let bar = app.navigationBars["Try the Remote"]
         for _ in 0..<12 {
             let top = bar.frame.maxY + 8

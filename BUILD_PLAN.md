@@ -37,6 +37,14 @@ The competitive position stays the same: no ad, account, subscription or cloud h
 
 **Acceptance:** [HR-058](docs/HR-058-ONE-SCREEN-REMOTE.md).
 
+### HR-059 — Run the offline demo on the real remote
+
+- [x] The demo renders the real remote against the offline model, with a labeled "Offline Demo" preview and no claim of a connection.
+- [x] The real keyboard sheet reports demo text honestly and keeps none of it.
+- [ ] Regenerate the store images with the next public candidate.
+
+**Acceptance:** [HR-059](docs/HR-059-REAL-REMOTE-DEMO.md).
+
 ## Samsung App Store 1.0 cycle
 
 ### App Review response (October 30 rejection)

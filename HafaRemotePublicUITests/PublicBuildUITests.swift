@@ -25,7 +25,7 @@ final class PublicBuildUITests: XCTestCase {
         waitForExpectations(timeout: 5)
         app.buttons["openOfflineDemoButton"].tap()
         XCTAssertTrue(app.descendants(matching: .any)["offlineDemoLabel"].waitForExistence(timeout: 5))
-        let select = app.buttons["demo-select"]
+        let select = app.buttons["remote-select"]
         XCTAssertTrue(select.waitForExistence(timeout: 5))
         select.tap()
         XCTAssertEqual(app.staticTexts["demoActivity"].label, "Opened Watch in the demo.")
