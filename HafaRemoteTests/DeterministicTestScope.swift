@@ -18,14 +18,43 @@ struct DeterministicTestScope: SuiteTrait, TestTrait, TestScoping {
 
         let resources = DeterministicTestResources()
         try await DeterministicTestResources.$current.withValue(resources) {
-            let result = await runTestPhase(for: .seconds(45), "waiting for a test event") {
-                try await function()
-            }
+            let result = await runTestBody(function, resources: resources)
             try await runTestPhase(for: .seconds(10), "disconnecting test fixtures") {
                 await resources.cleanUp()
             }.get()
             try result.get()
         }
+    }
+}
+
+/// Runs the test body beside a watchdog in one task group, so the body never outlives this
+/// scope. On timeout the watchdog releases every parked fixture, which lets a body blocked on
+/// test state finish instead of hanging the run.
+private func runTestBody(
+    _ function: @Sendable () async throws -> Void, resources: DeterministicTestResources
+) async -> Result<Void, Error> {
+    let phase = "waiting for a test event"
+    let timeout = Duration.seconds(45)
+    do {
+        try await withoutActuallyEscaping(function) { body in
+            try await withThrowingTaskGroup(of: Bool.self) { group in
+                group.addTask {
+                    try await body()
+                    return true
+                }
+                group.addTask {
+                    try await Task.sleep(for: timeout)
+                    return false
+                }
+                defer { group.cancelAll() }
+                guard let finished = try await group.next(), !finished else { return }
+                await resources.cleanUp()
+                throw DeterministicTestTimeout(phase: phase, timeout: timeout)
+            }
+        }
+        return .success(())
+    } catch {
+        return .failure(error)
     }
 }
 
