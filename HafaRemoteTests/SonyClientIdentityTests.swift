@@ -126,9 +126,12 @@ struct SonyClientIdentityTests {
 
         #expect(displayCode.count == 6)
         #expect(digest.count == 32)
+        // The certificates are generated per run, so the code is random; pick a prefix that
+        // always differs from it instead of assuming the code never starts with "00".
+        let wrongPrefix = displayCode.hasPrefix("00") ? "11" : "00"
         #expect(throws: SonyClientIdentityError.pairingCodeMismatch) {
             try SonyPairingSecret.make(
-                pairingCode: "00" + String(displayCode.dropFirst(2)),
+                pairingCode: wrongPrefix + String(displayCode.dropFirst(2)),
                 clientCertificate: clientCertificate,
                 serverCertificate: serverCertificate
             )

@@ -210,7 +210,8 @@ final class HafaRemoteSupportUITests: XCTestCase {
     @MainActor private func cancelNativeShare(in app: XCUIApplication) {
         // Both native presentations must contain the activity UI before cancellation.
         let activity = app.collectionViews["activityCollectionView"]
-        XCTAssertTrue(activity.waitForExistence(timeout: 3))
+        // The system share sheet can take several seconds to appear on a loaded hosted runner.
+        XCTAssertTrue(activity.waitForExistence(timeout: 10))
         let close = app.buttons["Close"]
         if close.exists {
             XCTAssertTrue(close.isHittable)
