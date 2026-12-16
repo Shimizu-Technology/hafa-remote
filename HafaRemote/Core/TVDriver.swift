@@ -182,17 +182,27 @@ final class TVPeerLiveness: @unchecked Sendable {
     let closeEvents: AsyncStream<Void>
     private let continuation: AsyncStream<Void>.Continuation
     private let probe: @Sendable (UUID) async throws -> Void
+    private let now: @Sendable () -> ContinuousClock.Instant
     private let lock = NSLock()
     private var closed = false
-    private var lastResponse = Response(sequence: 0, receivedAt: .now)
+    private var lastResponse: Response
 
-    init(probe: @escaping @Sendable (UUID) async throws -> Void) {
+    init(
+        now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
+        probe: @escaping @Sendable (UUID) async throws -> Void
+    ) {
         self.probe = probe
+        self.now = now
+        lastResponse = Response(sequence: 0, receivedAt: now())
         (closeEvents, continuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
     }
 
     var isClosed: Bool { lock.withLock { closed } }
     var lastPeerResponse: Response { lock.withLock { lastResponse } }
+
+    func elapsed(since response: Response) -> Duration {
+        response.receivedAt.duration(to: now())
+    }
 
     /// Linearizes publishing a newly connected session with terminal socket events.
     func withOpenPeer(_ work: () -> Void) -> Bool {
@@ -215,7 +225,7 @@ final class TVPeerLiveness: @unchecked Sendable {
     func recordResponse() {
         lock.withLock {
             guard !closed else { return }
-            lastResponse = Response(sequence: lastResponse.sequence + 1, receivedAt: .now)
+            lastResponse = Response(sequence: lastResponse.sequence + 1, receivedAt: now())
         }
     }
 
