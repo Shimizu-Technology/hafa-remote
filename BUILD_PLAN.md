@@ -21,7 +21,7 @@ The competitive position stays the same: no ad, account, subscription or cloud h
 | HR-062 | Commands keep tap order; a held button stops when released; optional catalog reads never block or expire ordinary keys | Codex |
 | HR-063 | Saved-TV rediscovery runs inside the reconnect attempt, including older manual pairings; cold launch reaches the first command sooner | Codex |
 | HR-064 | The keyboard opens when the TV focuses a text field and types as you go, with OK and Back in the sheet | Opus, Gemini |
-| HR-065 | More Controls: phone-order number pad, section-scoped loading, favorite apps on the remote | Opus, Gemini |
+| HR-065 | More Controls: phone-order number pad, section-scoped loading, favorite apps first (kept off the main remote so it stays one screen) | Opus, Gemini |
 | HR-066 | TV-reported timeout and refusal get their own recovery; power-on waits for screen power where the TV reports it; late retry after reconnect attempts run out | Codex |
 | HR-067 | Internal: Sony protocol liveness and Vizio authenticated readiness | Codex |
 
@@ -44,6 +44,12 @@ The competitive position stays the same: no ad, account, subscription or cloud h
 - [ ] Regenerate the store images with the next public candidate.
 
 **Acceptance:** [HR-059](docs/HR-059-REAL-REMOTE-DEMO.md).
+
+### HR-065 — Tidy More Controls
+
+- [x] Favorite Apps first; phone-order keypad; loading limited to its own section.
+
+**Acceptance:** [HR-065](docs/HR-065-MORE-CONTROLS.md).
 
 ## Samsung App Store 1.0 cycle
 

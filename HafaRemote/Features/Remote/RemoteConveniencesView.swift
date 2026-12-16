@@ -19,6 +19,11 @@ struct RemoteConveniencesView: View {
     @State private var inputs: [TVInputSource] = []
     @State private var job: Task<Void, Never>?
     @State private var jobID: UUID?
+    /// The request in flight, so only its own section shows progress and the rest stays usable.
+    @State private var pendingRequest: PendingRequest?
+    @State private var commandJob: Task<Void, Never>?
+    /// Bumped by `cancel()`; every queued key checks it, so cancelling stops the whole queue.
+    @State private var commandGeneration = 0
     @State private var message: String?
     @State private var currentApp: TVAppShortcut?
     @State private var appName = ""
@@ -44,55 +49,7 @@ struct RemoteConveniencesView: View {
                         .listRowBackground(HafaTheme.surface)
                 }
             }
-            if capabilities.contains(.sourceMenu) {
-                Section {
-                    commandButton(.inputSource, name: "Open TV Inputs", symbol: "rectangle.on.rectangle")
-                    if capabilities.contains(.inputSelection) || context.brand == .vizio {
-                        ForEach(inputs) { input in
-                            Button(input.name) { perform(.selectInput(input)) }
-                                .frame(minHeight: 44)
-                                .accessibilityIdentifier("convenienceInput-\(input.value)")
-                                .listRowBackground(HafaTheme.surface)
-                        }
-                        Button("Refresh Inputs", systemImage: "arrow.clockwise") { perform(.inputs) }
-                            .frame(minHeight: 44)
-                            .listRowBackground(HafaTheme.surface)
-                    }
-                } header: {
-                    Text("Inputs")
-                        .foregroundStyle(HafaTheme.secondaryText)
-                }
-            }
-            if capabilities.contains(.channels) {
-                Section {
-                    commandButton(.channelUp, name: "Channel Up", symbol: "plus")
-                    commandButton(.channelDown, name: "Channel Down", symbol: "minus")
-                    if capabilities.contains(.guide) {
-                        commandButton(.guide, name: "TV Guide", symbol: "list.bullet.rectangle")
-                    }
-                    if capabilities.contains(.numberPad) {
-                        LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3)) {
-                            ForEach(RemoteCommand.allCases.filter { $0.digit != nil }, id: \.self) {
-                                command in
-                                Button {
-                                    sendCommand(command)
-                                } label: {
-                                    Text(String(command.digit ?? 0))
-                                        .frame(maxWidth: .infinity, minHeight: 48)
-                                        .contentShape(.rect)
-                                }
-                                .buttonStyle(.bordered)
-                                .accessibilityLabel("TV digit \(command.digit ?? 0)")
-                                .accessibilityIdentifier("convenience-\(command.rawValue)")
-                            }
-                        }
-                        .listRowBackground(HafaTheme.surface)
-                    }
-                } header: {
-                    Text("Channels")
-                        .foregroundStyle(HafaTheme.secondaryText)
-                }
-            }
+            // Favorites are what people come here for most, so they lead.
             if capabilities.contains(.favoriteApps) || context.brand == .samsung || context.brand == .vizio {
                 Section {
                     ForEach(preferences.favorites(for: context.stableDeviceKey)) { app in
@@ -111,10 +68,65 @@ struct RemoteConveniencesView: View {
                     )
                     .foregroundStyle(HafaTheme.secondaryText)
                 }
+            }
+            if capabilities.contains(.sourceMenu) {
+                Section {
+                    commandButton(.inputSource, name: "Open TV Inputs", symbol: "rectangle.on.rectangle")
+                    if capabilities.contains(.inputSelection) || context.brand == .vizio {
+                        ForEach(inputs) { input in
+                            Button(input.name) { perform(.selectInput(input)) }
+                                .frame(minHeight: 44)
+                                .disabled(job != nil)
+                                .accessibilityIdentifier("convenienceInput-\(input.value)")
+                                .listRowBackground(HafaTheme.surface)
+                        }
+                        if pendingRequest == .inputs { loadingRow("Loading inputs…") }
+                        Button("Refresh Inputs", systemImage: "arrow.clockwise") { perform(.inputs) }
+                            .frame(minHeight: 44)
+                            .disabled(job != nil)
+                            .listRowBackground(HafaTheme.surface)
+                    }
+                } header: {
+                    Text("Inputs")
+                        .foregroundStyle(HafaTheme.secondaryText)
+                }
+            }
+            if capabilities.contains(.channels) {
+                Section {
+                    commandButton(.channelUp, name: "Channel Up", symbol: "plus")
+                    commandButton(.channelDown, name: "Channel Down", symbol: "minus")
+                    if capabilities.contains(.guide) {
+                        commandButton(.guide, name: "TV Guide", symbol: "list.bullet.rectangle")
+                    }
+                    if capabilities.contains(.numberPad) {
+                        // Phone keypad order: 1–9, then 0 centered on the last row.
+                        Grid(horizontalSpacing: 8, verticalSpacing: 8) {
+                            ForEach(Self.keypadRows, id: \.self) { row in
+                                GridRow {
+                                    ForEach(Array(row.enumerated()), id: \.offset) { _, command in
+                                        if let command {
+                                            digitButton(command)
+                                        } else {
+                                            Color.clear.frame(height: 48).accessibilityHidden(true)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .listRowBackground(HafaTheme.surface)
+                    }
+                } header: {
+                    Text("Channels")
+                        .foregroundStyle(HafaTheme.secondaryText)
+                }
+            }
+            // The full list stays below the everyday controls.
+            if capabilities.contains(.favoriteApps) || context.brand == .samsung || context.brand == .vizio {
                 if context.brand == .vizio {
                     Section {
                         Button("Save Current TV App", systemImage: "star") { perform(.currentApp) }
                             .frame(minHeight: 44)
+                            .disabled(job != nil)
                             .listRowBackground(HafaTheme.surface)
                     } footer: {
                         Text(
@@ -130,8 +142,10 @@ struct RemoteConveniencesView: View {
                                 favorited: preferences.favorites(for: context.stableDeviceKey).contains(
                                     where: { $0.target == app.target }))
                         }
+                        if pendingRequest == .apps { loadingRow("Loading apps…") }
                         Button("Refresh Apps", systemImage: "arrow.clockwise") { perform(.apps) }
                             .frame(minHeight: 44)
+                            .disabled(job != nil)
                             .listRowBackground(HafaTheme.surface)
                     } header: {
                         Text(context.brand == .sony ? "Configured App Links" : "Apps Reported by TV")
@@ -155,6 +169,7 @@ struct RemoteConveniencesView: View {
                             set: { perform(.setKeyboardEnabled($0)) }
                         )
                     )
+                    .disabled(job != nil)
                     .accessibilityIdentifier("remoteKeyboardPreference")
                     .listRowBackground(HafaTheme.surface)
                 } footer: {
@@ -164,12 +179,8 @@ struct RemoteConveniencesView: View {
                     .foregroundStyle(HafaTheme.secondaryText)
                 }
             }
-            if job != nil {
-                Section {
-                    ProgressView("Requesting from TV…")
-                        .foregroundStyle(HafaTheme.secondaryText)
-                        .listRowBackground(HafaTheme.surface)
-                }
+            if pendingRequest == .other {
+                Section { loadingRow("Requesting from TV…") }
             }
             if let message {
                 Section {
@@ -180,12 +191,17 @@ struct RemoteConveniencesView: View {
                 }
             }
         }
-        .disabled(!isConnected || job != nil)
+        .disabled(!isConnected)
         .scrollContentBackground(.hidden)
         .background(HafaTheme.canvas)
         .navigationTitle("More Controls")
         .tint(HafaTheme.accent)
         .task(id: context.stableDeviceKey) {
+            // A different TV never inherits the previous one's lists, results or queued keys.
+            cancel()
+            apps = []
+            inputs = []
+            message = nil
             if isConnected
                 && (context.brand == .samsung
                     || (capabilities.contains(.favoriteApps) && context.brand == .sony))
@@ -222,6 +238,34 @@ struct RemoteConveniencesView: View {
         }
     }
 
+    static let keypadRows: [[RemoteCommand?]] = [
+        [.digit1, .digit2, .digit3], [.digit4, .digit5, .digit6], [.digit7, .digit8, .digit9],
+        [nil, .digit0, nil],
+    ]
+
+    private enum PendingRequest { case apps, inputs, other }
+
+    private func digitButton(_ command: RemoteCommand) -> some View {
+        Button {
+            sendCommand(command)
+        } label: {
+            Text(String(command.digit ?? 0))
+                .font(.title3.weight(.semibold))
+                .frame(maxWidth: .infinity, minHeight: 48)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.bordered)
+        .accessibilityLabel("TV digit \(command.digit ?? 0)")
+        .accessibilityIdentifier("convenience-\(command.rawValue)")
+    }
+
+    private func loadingRow(_ title: String) -> some View {
+        ProgressView(title)
+            .foregroundStyle(HafaTheme.secondaryText)
+            .frame(minHeight: 44)
+            .listRowBackground(HafaTheme.surface)
+    }
+
     private func commandButton(_ command: RemoteCommand, name: String, symbol: String) -> some View {
         Button(name, systemImage: symbol) { sendCommand(command) }
             .frame(minHeight: 44)
@@ -242,10 +286,11 @@ struct RemoteConveniencesView: View {
             .accessibilityHint("Requests this app on the selected TV.")
             .accessibilityIdentifier("\(inFavorites ? "favorite" : "available")App-\(app.name)")
             .disabled(
-                !capabilities.contains(.favoriteApps)
-                    && !apps.contains(where: { $0.target == app.target })
-                    && !(inFavorites && context.brand == .vizio && app.target.brand == .vizio
-                        && app.target.isValid)
+                job != nil
+                    || !capabilities.contains(.favoriteApps)
+                        && !apps.contains(where: { $0.target == app.target })
+                        && !(inFavorites && context.brand == .vizio && app.target.brand == .vizio
+                            && app.target.isValid)
             )
             Button {
                 do { try preferences.toggleFavorite(app, for: context.stableDeviceKey) } catch {
@@ -262,16 +307,17 @@ struct RemoteConveniencesView: View {
         .listRowBackground(HafaTheme.surface)
     }
 
+    /// Remote keys stay usable while a list loads; the session keeps them in order.
     private func sendCommand(_ command: RemoteCommand) {
-        guard job == nil, isConnected, scenePhase == .active else { return }
-        let id = UUID()
-        jobID = id
-        job = Task { @MainActor in
+        guard isConnected, scenePhase == .active else { return }
+        let previous = commandJob
+        let queuedGeneration = commandGeneration
+        commandJob = Task { @MainActor in
+            await previous?.value
+            guard !Task.isCancelled, commandGeneration == queuedGeneration, isConnected,
+                scenePhase == .active
+            else { return }
             await send(command)
-            if jobID == id {
-                jobID = nil
-                job = nil
-            }
         }
     }
 
@@ -280,11 +326,18 @@ struct RemoteConveniencesView: View {
         let id = UUID()
         jobID = id
         message = nil
+        pendingRequest =
+            switch request {
+            case .apps: .apps
+            case .inputs: .inputs
+            default: .other
+            }
         job = Task { @MainActor in
             defer {
                 if jobID == id {
                     jobID = nil
                     job = nil
+                    pendingRequest = nil
                 }
             }
             do {
@@ -328,6 +381,10 @@ struct RemoteConveniencesView: View {
         jobID = nil
         job?.cancel()
         job = nil
+        pendingRequest = nil
+        commandGeneration += 1
+        commandJob?.cancel()
+        commandJob = nil
         currentApp = nil
         appName = ""
         isNamingApp = false

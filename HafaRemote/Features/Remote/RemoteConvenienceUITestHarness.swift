@@ -30,7 +30,7 @@
             let holdTime: ContinuousClock.Instant? = tracesHolds ? .now : nil
             let driver = ConvenienceUIFixtureDriver(
                 brand: brand, negotiated: negotiated, television: television, probe: probe,
-                tracesHolds: tracesHolds)
+                tracesHolds: tracesHolds, slowCatalog: arguments.contains("-convenience-slow-apps"))
             self.driver = driver
             let clock: any RemoteSessionClock =
                 tracesHolds ? HoldFixtureClock() : ContinuousRemoteSessionClock()
@@ -124,6 +124,9 @@
                     Text(probe.lastEvent).font(.caption2).opacity(0.01)
                         .accessibilityIdentifier("convenienceFixtureTrace")
                         .allowsHitTesting(false)
+                    Text(probe.catalogSafetyExpired ? "expired" : "held").font(.caption2).opacity(0.01)
+                        .accessibilityIdentifier("convenienceCatalogSafety")
+                        .allowsHitTesting(false)
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -161,6 +164,8 @@
     @MainActor @Observable final class ConvenienceUIProbe {
         var lastEvent = "none"
         var admittedRepeats: Set<String> = []
+        /// Set if the slow app list was released by its safety limit instead of by Channel Up.
+        var catalogSafetyExpired = false
     }
 
     actor ConvenienceUIFixtureDriver: RemoteSessionDriving {
@@ -169,19 +174,24 @@
         let probe: ConvenienceUIProbe
         private var television: ConnectedTV
         private let tracesHolds: Bool
+        /// Holds the app list until Channel Up arrives (or a 60 s safety limit), so a key that
+        /// waits behind the list can never be observed and the test fails instead of passing.
+        private let slowCatalog: Bool
+        private var catalogGate: CheckedContinuation<Void, Never>?
         private var commands: [RemoteCommand] = []
         private var didPark: Set<RemoteCommand> = []
         private var parkedWrite: CheckedContinuation<Void, Never>?
 
         init(
             brand: TVBrand, negotiated: Bool, television: ConnectedTV, probe: ConvenienceUIProbe,
-            tracesHolds: Bool
+            tracesHolds: Bool, slowCatalog: Bool = false
         ) {
             self.brand = brand
             self.negotiated = negotiated
             self.television = television
             self.probe = probe
             self.tracesHolds = tracesHolds
+            self.slowCatalog = slowCatalog
         }
         nonisolated static func television(brand: TVBrand, identity: String, negotiated: Bool) -> ConnectedTV
         {
@@ -214,6 +224,7 @@
             try RemoteCommandWriteContext.check()
             guard tracesHolds else {
                 await record("command:\(command.rawValue)")
+                if command == .channelUp { releaseCatalog() }
                 return
             }
             commands.append(command)
@@ -228,6 +239,30 @@
             }
         }
 
+        private func holdCatalogUntilChannelUp() async {
+            let safety = Task { [weak self] in
+                guard (try? await Task.sleep(for: .seconds(60))) != nil else { return }
+                await self?.expireCatalogSafety()
+            }
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { catalogGate = $0 }
+            } onCancel: {
+                Task { await self.releaseCatalog() }
+            }
+            safety.cancel()
+        }
+
+        private func expireCatalogSafety() async {
+            guard catalogGate != nil else { return }
+            await MainActor.run { probe.catalogSafetyExpired = true }
+            releaseCatalog()
+        }
+
+        private func releaseCatalog() {
+            catalogGate?.resume()
+            catalogGate = nil
+        }
+
         func finishParkedWrite() {
             parkedWrite?.resume()
             parkedWrite = nil
@@ -240,6 +275,7 @@
             switch request {
             case .apps:
                 await record("request:apps")
+                if slowCatalog { await holdCatalogUntilChannelUp() }
                 guard negotiated else { throw TVConvenienceError.unavailable }
                 if brand == .sony { return .apps(TVAppShortcut.sonyConfiguredLinks) }
                 return .apps([
@@ -285,7 +321,10 @@
                 stableDeviceKey: television.stableDeviceKey, powerState: .on,
                 protocolReportedCapabilities: television.capabilities)
         }
-        func disconnect() { finishParkedWrite() }
+        func disconnect() {
+            finishParkedWrite()
+            releaseCatalog()
+        }
         func forget(addressText: String) {}
         private func record(_ event: String) async { await MainActor.run { probe.lastEvent = event } }
     }

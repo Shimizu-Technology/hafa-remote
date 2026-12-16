@@ -16,6 +16,16 @@ final class HafaRemoteConvenienceUITests: XCTestCase {
             button.tap()
             assertTrace("command:\(command)", in: app)
         }
+        // Phone keypad order: 1-2-3 across the top, 0 centered under 8.
+        let one = app.buttons["convenience-digit1"]
+        let three = app.buttons["convenience-digit3"]
+        let eight = app.buttons["convenience-digit8"]
+        let zero = app.buttons["convenience-digit0"]
+        reveal(zero, in: app)
+        XCTAssertLessThan(one.frame.midX, three.frame.midX)
+        XCTAssertEqual(one.frame.midY, three.frame.midY, accuracy: 2)
+        XCTAssertGreaterThan(zero.frame.minY, eight.frame.maxY)
+        XCTAssertEqual(zero.frame.midX, eight.frame.midX, accuracy: 2)
         let appButton = app.buttons["availableApp-Synthetic Video"]
         reveal(appButton, in: app)
         XCTAssertGreaterThanOrEqual(appButton.frame.height, 44)
@@ -70,6 +80,29 @@ final class HafaRemoteConvenienceUITests: XCTestCase {
         attach(app, name: "Samsung-pad-and-volume-hold-release")
     }
 
+    /// A slow app list keeps its own section busy; remote keys still reach the TV at once and the
+    /// session stays connected (the list outlasts an ordinary key's three-second limit).
+    @MainActor
+    func testKeysStayUsableWhileAppListLoadsSlowly() {
+        let app = launch(extra: ["-convenience-slow-apps"])
+        openMore(app)
+        assertTrace("request:apps", in: app)
+        let channelUp = app.buttons["convenience-channelUp"]
+        reveal(channelUp, in: app)
+        XCTAssertTrue(channelUp.isEnabled)
+        // The fixture holds the list until it sees Channel Up, so the list is still loading here
+        // (its row may be scrolled out of the lazy list). A key that waited behind the list would
+        // never arrive, and this trace would time out.
+        channelUp.tap()
+        assertTrace("command:channelUp", in: app)
+        // Channel Up, not the fixture's safety limit, released the list.
+        XCTAssertEqual(app.staticTexts["convenienceCatalogSafety"].label, "held")
+        // The list finishes later and the screen never shows the disconnected notice.
+        let video = app.buttons["availableApp-Synthetic Video"]
+        reveal(video, in: app)
+        XCTAssertFalse(app.staticTexts["Reconnect to use these controls."].exists)
+    }
+
     @MainActor
     func testSamsungFavoritesStayWithTheirTVAndStarDoesNotLaunch() {
         let app = launch()
@@ -79,7 +112,8 @@ final class HafaRemoteConvenienceUITests: XCTestCase {
         reveal(save, in: app)
         save.tap()
         XCTAssertEqual(app.staticTexts["convenienceFixtureTrace"].label, "request:apps")
-        reveal(app.buttons["favoriteApp-Synthetic Video"], in: app)
+        // Favorites lead More Controls, above the full list the star was tapped in.
+        reveal(app.buttons["favoriteApp-Synthetic Video"], in: app, direction: .down)
         backToRemote(app)
         app.buttons["switchConvenienceFixtureTV"].tap()
         XCTAssertTrue(app.staticTexts["Synthetic Samsung B"].waitForExistence(timeout: 3))
@@ -261,18 +295,33 @@ final class HafaRemoteConvenienceUITests: XCTestCase {
     }
 
     private enum Direction { case up, down }
+    /// Asks for hittability only once the element is fully between the bar and the screen bottom:
+    /// XCTest throws ("activation point invalid") for an element scrolled under the bar.
+    @MainActor private func isOnScreen(_ element: XCUIElement, in app: XCUIApplication) -> Bool {
+        guard element.exists else { return false }
+        let frame = element.frame
+        guard !frame.isEmpty else { return false }
+        let top =
+            app.navigationBars.firstMatch.exists ? app.navigationBars.firstMatch.frame.maxY : app.frame.minY
+        return frame.minY >= top && frame.maxY <= app.frame.maxY
+    }
     @MainActor private func reveal(
         _ element: XCUIElement, in app: XCUIApplication, direction: Direction = .up
     ) {
-        for _ in 0..<12 where !element.isHittable {
-            panGutter(in: app, upward: direction == .up)
+        for _ in 0..<12 where !isOnScreen(element, in: app) {
+            // Once the element exists, scroll toward it rather than in the starting direction.
+            let upward = element.exists ? element.frame.midY > app.frame.midY : direction == .up
+            panGutter(in: app, upward: upward)
         }
         XCTAssertTrue(element.waitForExistence(timeout: 5))
         // Scrolling settles asynchronously on loaded hosted runners. If the element is still not
-        // hittable, nudge it toward the middle of the screen and wait again.
+        // on screen and hittable, nudge it toward the middle of the screen and wait again.
         for _ in 0..<3 {
-            let hittable = expectation(for: NSPredicate(format: "hittable == true"), evaluatedWith: element)
-            if XCTWaiter.wait(for: [hittable], timeout: 5) == .completed { return }
+            let deadline = Date().addingTimeInterval(5)
+            while Date() < deadline {
+                if isOnScreen(element, in: app), element.isHittable { return }
+                RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+            }
             panGutter(in: app, upward: element.frame.midY > app.frame.midY)
         }
         XCTFail("\(element.identifier) never became hittable after scrolling settled")
