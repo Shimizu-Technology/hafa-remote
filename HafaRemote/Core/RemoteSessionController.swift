@@ -477,10 +477,11 @@ actor RemoteSessionController {
 
     func send(
         _ command: RemoteCommand, expectedDeviceKey: String? = nil,
-        activityStartedAt: ContinuousClock.Instant = .now
+        activityStartedAt: ContinuousClock.Instant? = nil
     ) async throws {
         let scope = try requireWriteScope(expectedDeviceKey)
-        try await queueWrite(scope: scope, startedAt: activityStartedAt) { [weak self] entry in
+        try await queueWrite(scope: scope, startedAt: activityStartedAt ?? commandNow()) {
+            [weak self] entry in
             guard let self else { throw CancellationError() }
             try await self.writeCommand(command, entry: entry)
         }
@@ -504,10 +505,11 @@ actor RemoteSessionController {
 
     func sendText(
         _ input: RemoteTextInput, expectedDeviceKey: String? = nil,
-        activityStartedAt: ContinuousClock.Instant = .now
+        activityStartedAt: ContinuousClock.Instant? = nil
     ) async throws {
         let scope = try requireWriteScope(expectedDeviceKey)
-        try await queueWrite(scope: scope, startedAt: activityStartedAt) { [weak self] entry in
+        try await queueWrite(scope: scope, startedAt: activityStartedAt ?? commandNow()) {
+            [weak self] entry in
             guard let self else { throw CancellationError() }
             try await self.performSend(entry) { try await self.driver.sendText(input) }
         }
@@ -768,9 +770,11 @@ actor RemoteSessionController {
         try await RemoteCommandWriteContext.$authorize.withValue(authorize, operation: operation)
     }
 
-    func powerOffAndDisconnect(expectedDeviceKey: String, activityStartedAt: ContinuousClock.Instant = .now)
+    func powerOffAndDisconnect(expectedDeviceKey: String, activityStartedAt: ContinuousClock.Instant? = nil)
         async throws -> Bool
     {
+        // A write's age starts on the same clock that later checks it.
+        let activityStartedAt = activityStartedAt ?? commandNow()
         let scope = try requireWriteScope(expectedDeviceKey)
         let ownerGeneration = scope.generation
         let teardownGeneration = UUID()

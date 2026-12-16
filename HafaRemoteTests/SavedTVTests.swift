@@ -1083,7 +1083,8 @@ struct SavedTVTests {
         var resolverCalls = 0
         let recovery = SavedTVAddressRecoveryCoordinator(
             discovery: TVDiscoveryStore(
-                backend: SavedTVRecoveryDiscoveryBackend(events: [.found(moved), .finished])),
+                backend: SavedTVRecoveryDiscoveryBackend(events: [.found(moved), .finished]),
+                clock: ManualRemoteSessionClock()),
             resolveUnaliasedTarget: { _, _ in
                 resolverCalls += 1
                 eligible = false
@@ -1122,7 +1123,8 @@ struct SavedTVTests {
         var resolverCalls = 0
         let recovery = SavedTVAddressRecoveryCoordinator(
             discovery: TVDiscoveryStore(
-                backend: SavedTVRecoveryDiscoveryBackend(events: [.found(moved), .finished])),
+                backend: SavedTVRecoveryDiscoveryBackend(events: [.found(moved), .finished]),
+                clock: ManualRemoteSessionClock()),
             resolveUnaliasedTarget: { candidates, remembered in
                 resolverCalls += 1
                 #expect(candidates == [moved.connectionTarget])
@@ -1170,8 +1172,8 @@ struct SavedTVTests {
         )
         let recovery = SavedTVAddressRecoveryCoordinator(
             discovery: TVDiscoveryStore(
-                backend: SavedTVRecoveryDiscoveryBackend(events: [.found(moved), .finished])
-            ))
+                backend: SavedTVRecoveryDiscoveryBackend(events: [.found(moved), .finished]),
+                clock: ManualRemoteSessionClock()))
         defer { recovery.cancel() }
         let (connections, didConnect) = AsyncStream<TVConnectionTarget>.makeStream()
         defer { didConnect.finish() }
@@ -1212,8 +1214,8 @@ struct SavedTVTests {
         )
         let recovery = SavedTVAddressRecoveryCoordinator(
             discovery: TVDiscoveryStore(
-                backend: SavedTVRecoveryDiscoveryBackend(events: [.found(candidate), .finished])
-            ))
+                backend: SavedTVRecoveryDiscoveryBackend(events: [.found(candidate), .finished]),
+                clock: ManualRemoteSessionClock()))
         defer { recovery.cancel() }
         var connections = 0
         recovery.recover(stableDeviceKey: "sony:synthetic-authenticated-identity", cachedTarget: cached) {

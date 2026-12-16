@@ -19,9 +19,20 @@ struct DeterministicTestScope: SuiteTrait, TestTrait, TestScoping {
         let resources = DeterministicTestResources()
         try await DeterministicTestResources.$current.withValue(resources) {
             let result = await runTestBody(function, resources: resources)
-            try await runTestPhase(for: .seconds(10), "disconnecting test fixtures") {
-                await resources.cleanUp()
-            }.get()
+            // Parked work is released synchronously, so even a cancelled run never leaves a
+            // fixture suspended; only the async disconnects get a bounded phase.
+            resources.releaseParked()
+            let cleanup = await runTestPhase(for: .seconds(10), "disconnecting test fixtures") {
+                await resources.disconnectAll()
+            }
+            // A teardown problem never hides the test's own failure.
+            if case .failure(let cleanupError) = cleanup {
+                if case .failure = result {
+                    Issue.record(cleanupError)
+                } else {
+                    throw cleanupError
+                }
+            }
             try result.get()
         }
     }
@@ -48,7 +59,8 @@ private func runTestBody(
                 }
                 defer { group.cancelAll() }
                 guard let finished = try await group.next(), !finished else { return }
-                await resources.cleanUp()
+                // Release parked fixtures so the cancelled body can unwind inside this group.
+                resources.releaseParked()
                 throw DeterministicTestTimeout(phase: phase, timeout: timeout)
             }
         }
@@ -122,14 +134,29 @@ final class DeterministicTestResources: @unchecked Sendable {
     }
 
     func cleanUp() async {
-        let (cancellations, disconnects) = lock.withLock {
+        releaseParked()
+        await disconnectAll()
+    }
+
+    /// Resumes every parked continuation and cancels tracked tasks. Synchronous, so it runs even
+    /// when the surrounding test task is already cancelled.
+    func releaseParked() {
+        let cancellations = lock.withLock {
             closed = true
-            let actions = (cancellation, disconnect)
+            let actions = cancellation
             cancellation.removeAll()
-            disconnect.removeAll()
             return actions
         }
         for cancel in cancellations { cancel() }
+    }
+
+    func disconnectAll() async {
+        let disconnects = lock.withLock {
+            closed = true
+            let actions = disconnect
+            disconnect.removeAll()
+            return actions
+        }
         for disconnect in disconnects { await disconnect() }
     }
 }
