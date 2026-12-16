@@ -3,13 +3,15 @@ import Testing
 
 @testable import HafaRemote
 
+@Suite(DeterministicTestScope())
 struct RemoteSessionControllerTests {
     @Test("Cancelled manual deadlines cannot be mistaken for live retry timers")
     func cancelledDeadlineIsHiddenBeforeDeferredCleanup() async throws {
         let cleanup = ManualClockCleanupBarrier()
         let clock = ManualRemoteSessionClock(beforeCancellationCleanup: { await cleanup.wait() })
         let deadline = Task { try await clock.sleep(for: .seconds(1)) }
-        await waitUntil { await clock.pendingSleeps.contains(.seconds(1)) }
+        trackTestTask(deadline)
+        try await clock.changes.wait { await clock.pendingSleeps.contains(.seconds(1)) }
 
         deadline.cancel()
         #expect(await clock.pendingSleeps.isEmpty)
@@ -30,7 +32,7 @@ struct RemoteSessionControllerTests {
             expectedSavedDeviceID: isSaved ? "synthetic-authenticated-sony" : nil,
             discoveryIdentifier: "synthetic-sony-advertisement"
         )
-        let controller = RemoteSessionController(driver: RejectingSonyPairingContextFixture())
+        let controller = makeTestSession(driver: RejectingSonyPairingContextFixture())
         await controller.connect(to: target)
         #expect(await controller.state == (isSaved ? .savedPairingRejected : .denied))
         await controller.disconnect()
@@ -44,17 +46,15 @@ struct RemoteSessionControllerTests {
             modelName: "Synthetic Model", firmwareVersion: nil
         )
         let driver = ObservedPowerFixture(television: television)
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver, configuration: testConfiguration(reconnectDelays: []))
         await session.connect(to: television.connectionTarget)
         await driver.publish(power: .standby, identity: television.stableDeviceKey)
-        await waitUntil {
-            await session.state
-                == .connected(
-                    television.applying(
-                        TVSessionObservation(
-                            stableDeviceKey: television.stableDeviceKey, powerState: .standby)))
-        }
+        try await waitForState(
+            session,
+            .connected(
+                television.applying(
+                    TVSessionObservation(stableDeviceKey: television.stableDeviceKey, powerState: .standby))))
         await driver.publish(power: .on, identity: "samsung:synthetic-other-tv")
         // The explicit refresh awaits consumption of the same foreign snapshot,
         // rather than relying on scheduler yields to drain the observation stream.
@@ -69,7 +69,7 @@ struct RemoteSessionControllerTests {
         await driver.publish(power: .on, identity: television.stableDeviceKey)
         #expect(await session.state == .offline)
         await session.applicationWillEnterForeground()
-        await waitUntil { await session.state == .connected(television) }
+        try await waitForState(session, .connected(television))
         await session.disconnect()
     }
 
@@ -84,7 +84,7 @@ struct RemoteSessionControllerTests {
         )
         let driver = ObservedPowerFixture(
             television: television, sendError: rejection == .unsupportedCommand ? rejection : nil)
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver, configuration: testConfiguration(reconnectDelays: []))
         await session.connect(to: television.connectionTarget)
         await #expect(throws: rejection) {
@@ -109,12 +109,12 @@ struct RemoteSessionControllerTests {
             modelName: "Synthetic Model", firmwareVersion: nil
         )
         let driver = ObservedPowerFixture(television: television)
-        let store = RemoteSessionStore(controller: RemoteSessionController(driver: driver))
+        let store = RemoteSessionStore(controller: makeTestSession(driver: driver))
         await store.connect(to: television.connectionTarget)
         await driver.publish(power: .on, identity: television.stableDeviceKey)
-        await waitUntil { @MainActor in store.observedPowerState == .on }
+        try await waitForObservedState { store.observedPowerState == .on }
         await store.disconnect(clearRememberedTV: false)
-        await waitUntil { @MainActor in store.state == .idle }
+        try await waitForObservedState { store.state == .idle }
         #expect(store.observedPowerState == .unknown)
         #expect(store.lastConnectedTV?.powerState == .unknown)
     }
@@ -123,7 +123,7 @@ struct RemoteSessionControllerTests {
     func boundedReconnectLeavesRecoveryAvailable() async throws {
         let clock = ManualRemoteSessionClock()
         let driver = MockRemoteSessionDriver(outcomes: Array(repeating: .failure(.offline), count: 7))
-        let session = RemoteSessionController(driver: driver, clock: clock, configuration: .production)
+        let session = makeTestSession(driver: driver, clock: clock, configuration: .production)
         let target = TVConnectionTarget(
             brand: .samsung, reportedDeviceID: "synthetic-saved-tv",
             address: try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.44"),
@@ -131,9 +131,9 @@ struct RemoteSessionControllerTests {
         )
         await session.connect(to: target)
         for delay in RemoteSessionConfiguration.production.reconnectDelays {
-            await resume(clock: clock, duration: delay)
+            try await resume(clock: clock, duration: delay)
         }
-        await waitUntil { await session.state == .offline }
+        try await waitForState(session, .offline)
         #expect(await driver.connectCallCount == 6)
         #expect(await clock.pendingSleeps.isEmpty)
         await session.connect(to: target)
@@ -149,13 +149,13 @@ struct RemoteSessionControllerTests {
         let tv = try documentationTV(address: "192.0.2.45", reportedDeviceID: "synthetic-saved-tv")
         let driver = MockRemoteSessionDriver(
             outcomes: [.failure(failure), .success(tv: tv, announcesPairing: false)])
-        let session = RemoteSessionController(driver: driver, clock: clock, configuration: .production)
+        let session = makeTestSession(driver: driver, clock: clock, configuration: .production)
         await session.connect(to: tv.connectionTarget)
         // Offline, not a dead-end failure: the bounded retry is already scheduled.
         #expect(await session.state == .reconnecting(attempt: 1))
         let firstDelay = try #require(RemoteSessionConfiguration.production.reconnectDelays.first)
-        await resume(clock: clock, duration: firstDelay)
-        await waitUntil { await session.state == .connected(tv) }
+        try await resume(clock: clock, duration: firstDelay)
+        try await waitForState(session, .connected(tv))
         #expect(await driver.connectCallCount == 2)
         await session.disconnect()
     }
@@ -163,7 +163,7 @@ struct RemoteSessionControllerTests {
     @Test("A new address that does not answer as a supported TV is reported as unsupported")
     func unreadableNewAddressIsUnsupported() async throws {
         let driver = MockRemoteSessionDriver(outcomes: [.failure(.samsungDeviceInfoInvalid)])
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver, configuration: testConfiguration(reconnectDelays: [.seconds(1)]))
         await session.connect(to: "192.0.2.46")
         #expect(await session.state == .unsupported)
@@ -176,7 +176,7 @@ struct RemoteSessionControllerTests {
         let tv = try documentationTV(address: "192.0.2.47", reportedDeviceID: "synthetic-power-tv")
         let driver = MockRemoteSessionDriver(
             outcomes: [.success(tv: tv, announcesPairing: false), .success(tv: tv, announcesPairing: false)])
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver, configuration: testConfiguration(reconnectDelays: []))
         await session.connect(to: tv.connectionTarget)
         #expect(await session.state == .connected(tv))
@@ -191,7 +191,7 @@ struct RemoteSessionControllerTests {
         await session.applicationDidEnterBackground()
         #expect(await session.state == .idle)
         await session.applicationWillEnterForeground()
-        await waitUntil { await session.state == .connected(tv) }
+        try await waitForState(session, .connected(tv))
         #expect(await driver.connectCallCount == 2)
         await session.disconnect()
     }
@@ -201,7 +201,7 @@ struct RemoteSessionControllerTests {
         let tv = try documentationTV(address: "192.0.2.48", reportedDeviceID: "synthetic-power-tv")
         let driver = MockRemoteSessionDriver(
             outcomes: [.success(tv: tv, announcesPairing: false), .success(tv: tv, announcesPairing: false)])
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver, configuration: testConfiguration(reconnectDelays: []))
         await session.connect(to: tv.connectionTarget)
         #expect(try await session.powerOffAndDisconnect(expectedDeviceKey: tv.stableDeviceKey))
@@ -233,12 +233,12 @@ struct RemoteSessionControllerTests {
             .success(tv: tv, announcesPairing: false),
             .success(tv: tv, announcesPairing: false),
         ])
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver, configuration: testConfiguration(reconnectDelays: []))
         await session.connect(to: candidate)
         await session.applicationDidEnterBackground()
         await session.applicationWillEnterForeground()
-        await waitUntil { await session.state == .connected(tv) }
+        try await waitForState(session, .connected(tv))
 
         #expect(await driver.presentedTargets == [candidate, tv.connectionTarget])
         #expect(await driver.presentedTargets.last?.expectedSavedDeviceID == tv.reportedDeviceID)
@@ -260,13 +260,13 @@ struct RemoteSessionControllerTests {
         let tv = try documentationTV(address: "192.0.2.51", reportedDeviceID: "synthetic-eof-tv")
         let socket = SamsungPeerFixture()
         let driver = SamsungLivenessDriver(tv: tv, sockets: [socket])
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver, configuration: testConfiguration(reconnectDelays: []))
         await session.connect(to: tv.connectionTarget)
         #expect(await session.state == .connected(tv))
 
         await closeWithReaderEOF(socket)
-        await waitUntil { await session.state == .offline }
+        try await waitForState(session, .offline)
         #expect(socket.liveness.isClosed)
         await #expect(throws: RemoteSessionControllerError.notConnected) { try await session.send(.select) }
         await session.disconnect()
@@ -280,7 +280,7 @@ struct RemoteSessionControllerTests {
         for socket in sockets { await closeWithReaderEOF(socket) }
         let clock = ManualRemoteSessionClock()
         let driver = SamsungLivenessDriver(tv: tv, sockets: sockets)
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver, clock: clock,
             configuration: testConfiguration(reconnectDelays: [.seconds(13), .seconds(17)]))
         var states = await session.states().makeAsyncIterator()
@@ -288,10 +288,10 @@ struct RemoteSessionControllerTests {
 
         await session.connect(to: tv.connectionTarget)
         #expect(await session.state == .reconnecting(attempt: 1))
-        await resume(clock: clock, duration: .seconds(13))
-        await waitUntil { await session.state == .reconnecting(attempt: 2) }
-        await resume(clock: clock, duration: .seconds(17))
-        await waitUntil { await session.state == .offline }
+        try await resume(clock: clock, duration: .seconds(13))
+        try await waitForState(session, .reconnecting(attempt: 2))
+        try await resume(clock: clock, duration: .seconds(17))
+        try await waitForState(session, .offline)
         #expect(await driver.connectCallCount == 3)
         #expect(await clock.pendingSleeps.isEmpty)
 
@@ -315,24 +315,25 @@ struct RemoteSessionControllerTests {
         let clock = ManualRemoteSessionClock()
         let driver = SamsungLivenessDriver(
             tv: tv, sockets: [socket, replacement], suspendedCommand: .powerOff)
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver, clock: clock,
             configuration: testConfiguration(
                 reconnectDelays: [.seconds(13)], healthCheckInterval: .seconds(5)))
         var updates = await session.stateUpdates().makeAsyncIterator()
-        _ = await updates.next()
+        try #require(await updates.next() != nil)
         await session.connect(to: tv.connectionTarget)
         #expect(await updates.next()?.state == .connecting)
         let connected = try #require(await updates.next())
         #expect(connected.state == .connected(tv))
         #expect(await session.ownsStateUpdate(connected))
-        await waitUntil { await clock.pendingSleeps.filter { $0 == .seconds(5) }.count == 2 }
+        try await clock.changes.wait { await clock.pendingSleeps.filter { $0 == .seconds(5) }.count == 2 }
 
         let powerOff = Task { try await session.powerOffAndDisconnect(expectedDeviceKey: tv.stableDeviceKey) }
-        await waitUntil { await driver.hasSuspendedWrite }
+        trackTestTask(powerOff)
+        try await driver.changes.wait { await driver.hasSuspendedWrite }
         await closeWithReaderEOF(socket)
         // A cancelled quiet timer shows the controller handled EOF while the write was still parked.
-        await waitUntil { await !clock.pendingSleeps.contains(.seconds(5)) }
+        try await clock.changes.wait { await !clock.pendingSleeps.contains(.seconds(5)) }
         let ownership = await session.producerOwnership()
         #expect(ownership.snapshot.generation == connected.generation)
         #expect(!(await session.ownsStateUpdate(connected)))
@@ -352,9 +353,9 @@ struct RemoteSessionControllerTests {
         } else {
             await #expect(throws: SamsungConnectionError.unavailable) { _ = try await powerOff.value }
             #expect(await session.state == .reconnecting(attempt: 1))
-            await resume(clock: clock, duration: .seconds(13))
+            try await resume(clock: clock, duration: .seconds(13))
         }
-        await waitUntil { await session.state == .connected(tv) }
+        try await waitForState(session, .connected(tv))
         #expect(await driver.connectCallCount == 2)
         await session.disconnect()
     }
@@ -365,15 +366,19 @@ struct RemoteSessionControllerTests {
         let socket = SamsungPeerFixture()
         let clock = ManualRemoteSessionClock()
         let driver = SamsungLivenessDriver(tv: tv, sockets: [socket], suspendedCommand: .select)
-        let session = RemoteSessionController(
-            driver: driver, clock: clock, configuration: testConfiguration(reconnectDelays: [.seconds(13)]))
+        let writeEnqueued = TestStateSignal()
+        let session = makeTestSession(
+            driver: driver, clock: clock, configuration: testConfiguration(reconnectDelays: [.seconds(13)]),
+            onWriteEnqueued: { writeEnqueued.notify() })
         await session.connect(to: tv.connectionTarget)
         let send = Task { try await session.send(.select) }
-        await waitUntil { await driver.hasSuspendedWrite }
+        trackTestTask(send)
+        try await driver.changes.wait { await driver.hasSuspendedWrite }
         let powerOff = Task { try await session.powerOffAndDisconnect(expectedDeviceKey: tv.stableDeviceKey) }
-        await waitUntil { session.waitingWriteCount == 1 }
+        trackTestTask(powerOff)
+        try await writeEnqueued.wait { session.waitingWriteCount == 1 }
         await closeWithReaderEOF(socket)
-        await waitUntil { await clock.pendingSleeps.contains(.seconds(13)) }
+        try await clock.changes.wait { await clock.pendingSleeps.contains(.seconds(13)) }
         #expect(await session.state == .reconnecting(attempt: 1))
         #expect(await driver.hasSuspendedWrite)
         await driver.finishWrite(.success(()))
@@ -389,15 +394,16 @@ struct RemoteSessionControllerTests {
         let socket = SamsungPeerFixture()
         let clock = ManualRemoteSessionClock()
         let driver = SamsungLivenessDriver(tv: tv, sockets: [socket], suspendedCommand: .select)
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver, clock: clock,
             configuration: testConfiguration(
                 reconnectDelays: [.seconds(13)], healthCheckInterval: .seconds(5)))
         await session.connect(to: tv.connectionTarget)
         let connected = await session.producerOwnership().snapshot
-        await waitUntil { await clock.pendingSleeps.filter { $0 == .seconds(5) }.count == 2 }
+        try await clock.changes.wait { await clock.pendingSleeps.filter { $0 == .seconds(5) }.count == 2 }
         let send = Task { try await session.send(.select) }
-        await waitUntil { await driver.hasSuspendedWrite }
+        trackTestTask(send)
+        try await driver.changes.wait { await driver.hasSuspendedWrite }
         await driver.finishWrite(.failure(SamsungConnectionError.invalidResponse))
         await #expect(throws: SamsungConnectionError.invalidResponse) { try await send.value }
         #expect(await session.state == .failed(.unexpected))
@@ -420,7 +426,7 @@ struct RemoteSessionControllerTests {
                     .failure(.samsungPairingBusy), .failure(.samsungPairingBusy),
                     .success(tv: tv, announcesPairing: false),
                 ])
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver, clock: clock,
             configuration: testConfiguration(reconnectDelays: [.seconds(13), .seconds(17)]))
         if fromForeground {
@@ -428,15 +434,15 @@ struct RemoteSessionControllerTests {
             await session.applicationDidEnterBackground()
         }
         var states = await session.states().makeAsyncIterator()
-        _ = await states.next()
+        try #require(await states.next() != nil)
         if fromForeground {
             await session.applicationWillEnterForeground()
         } else {
             await session.connect(to: tv.connectionTarget)
         }
-        await resume(clock: clock, duration: .seconds(13))
-        await resume(clock: clock, duration: .seconds(17))
-        await waitUntil { await session.state == .connected(tv) }
+        try await resume(clock: clock, duration: .seconds(13))
+        try await resume(clock: clock, duration: .seconds(17))
+        try await waitForState(session, .connected(tv))
         await session.disconnect()
 
         var published: [RemoteSessionState] = []
@@ -455,13 +461,13 @@ struct RemoteSessionControllerTests {
             outcomes: [
                 .failure(.samsungPairingBusy), .failure(.samsungPairingBusy), .failure(.samsungPairingBusy),
             ])
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver, clock: clock,
             configuration: testConfiguration(reconnectDelays: [.seconds(13), .seconds(17)]))
         await session.connect(to: tv.connectionTarget)
-        await resume(clock: clock, duration: .seconds(13))
-        await resume(clock: clock, duration: .seconds(17))
-        await waitUntil { await session.state == .failed(.timedOut(.connect)) }
+        try await resume(clock: clock, duration: .seconds(13))
+        try await resume(clock: clock, duration: .seconds(17))
+        try await waitForState(session, .failed(.timedOut(.connect)))
         // No further retry is scheduled once the budget is spent.
         let pending = await clock.pendingSleeps
         #expect(!pending.contains(.seconds(13)) && !pending.contains(.seconds(17)))
@@ -479,15 +485,16 @@ struct RemoteSessionControllerTests {
             driver: driver, clock: clock,
             configuration: testConfiguration(reconnectDelays: [], healthCheckInterval: .seconds(5)))
         weak let owner = session
+        DeterministicTestResources.onDisconnect { [weak session] in await session?.disconnect() }
         await session?.connect(to: tv.connectionTarget)
-        await advanceSamsungPolls(clock)
-        await waitUntil { socket.ping.hasPendingCallback }
-        await waitUntil { await driver.observationCalls == 1 }
-        await waitUntil { await clock.pendingSleeps.filter { $0 == .seconds(3) }.count == 2 }
+        try await advanceSamsungPolls(clock)
+        try await socket.ping.waitForCallback()
+        try await driver.changes.wait { await driver.observationCalls == 1 }
+        try await clock.changes.wait { await clock.pendingSleeps.filter { $0 == .seconds(3) }.count == 2 }
 
         session = nil
         #expect(owner == nil)
-        await waitUntil { await driver.expiredObservations == 1 }
+        try await driver.changes.wait { await driver.expiredObservations == 1 }
         #expect(await clock.pendingSleeps.isEmpty)
         socket.ping.complete(error: nil)
         #expect(!socket.liveness.isClosed)
@@ -496,37 +503,40 @@ struct RemoteSessionControllerTests {
     @Test("An authenticated Samsung frame extends the quiet interval and invalidates the old expiry")
     func samsungFrameExtendsQuietInterval() async throws {
         let tv = try documentationTV(address: "192.0.2.61", reportedDeviceID: "synthetic-active-frame-tv")
-        let socket = SamsungPeerFixture()
+        let now = ManualInputTime()
+        let socket = SamsungPeerFixture(now: now)
         let clock = ManualRemoteSessionClock()
         let interval = Duration.seconds(60)
         let driver = SamsungLivenessDriver(tv: tv, sockets: [socket])
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver, clock: clock,
             configuration: testConfiguration(reconnectDelays: [], healthCheckInterval: interval))
         await session.connect(to: tv.connectionTarget)
-        await waitUntil { await clock.pendingSleeps.filter { $0 == interval }.count == 2 }
+        try await clock.changes.wait { await clock.pendingSleeps.filter { $0 == interval }.count == 2 }
         let receiver = SyntheticSamsungFrameReceiver()
         let originalSequence = socket.liveness.lastPeerResponse.sequence
         let read = Task {
-            await SamsungCommandTransport.readEvents(liveness: socket.liveness, query: SamsungAppListQuery())
-            {
+            await SamsungCommandTransport.readEvents(
+                liveness: socket.liveness, query: SamsungAppListQuery()
+            ) {
                 try await receiver.receive()
             }
         }
-        await waitUntil { await receiver.isWaitingForEOF }
+        trackTestTask(read)
+        try await receiver.changes.wait { await receiver.isWaitingForEOF }
         #expect(socket.liveness.lastPeerResponse.sequence == originalSequence + 1)
         #expect(!socket.liveness.expire(ifResponseSequence: originalSequence))
-        await resume(clock: clock, duration: interval)
-        await resume(clock: clock, duration: interval)
-        await waitUntil { await clock.pendingSleeps.contains { $0 > .zero && $0 < interval } }
+        now.advance(by: .seconds(1))
+        try await resume(clock: clock, duration: interval)
+        try await resume(clock: clock, duration: interval)
+        let extendedDelay = interval - .seconds(1)
+        try await clock.changes.wait { await clock.pendingSleeps.contains(extendedDelay) }
         #expect(!socket.ping.hasPendingCallback)
-        if let remaining = await clock.pendingSleeps.first(where: { $0 > .zero && $0 < interval }) {
-            await resume(clock: clock, duration: remaining)
-            await waitUntil { socket.ping.hasPendingCallback }
-        }
+        try await resume(clock: clock, duration: extendedDelay)
+        try await socket.ping.waitForCallback()
         await receiver.finish()
         await read.value
-        await waitUntil { await session.state == .offline }
+        try await waitForState(session, .offline)
         socket.ping.complete(error: nil)
         await session.disconnect()
     }
@@ -544,26 +554,26 @@ struct RemoteSessionControllerTests {
         let current = SamsungPeerFixture()
         let clock = ManualRemoteSessionClock()
         let driver = SamsungLivenessDriver(tv: tv, sockets: [old, current])
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver, clock: clock,
             configuration: testConfiguration(reconnectDelays: [], healthCheckInterval: .seconds(5)))
         await session.connect(to: tv.connectionTarget)
-        await advanceSamsungPolls(clock)
-        await waitUntil { old.ping.hasPendingCallback }
+        try await advanceSamsungPolls(clock)
+        try await old.ping.waitForCallback()
 
         await session.connect(to: tv.connectionTarget)
         #expect(old.liveness.generation != current.liveness.generation)
-        await advanceSamsungPolls(clock)
-        await waitUntil { current.ping.hasPendingCallback }
+        try await advanceSamsungPolls(clock)
+        try await current.ping.waitForCallback()
         let currentResponse = current.liveness.lastPeerResponse
         let oldResponse = old.liveness.lastPeerResponse
         old.ping.complete(error: nil)
         #expect(current.liveness.lastPeerResponse.sequence == currentResponse.sequence)
         #expect(await session.state == .connected(tv))
 
-        await waitUntil { await clock.pendingSleeps.contains(.seconds(5)) }
-        await resume(clock: clock, duration: .seconds(3))
-        await waitUntil { await session.state == .offline }
+        try await clock.changes.wait { await clock.pendingSleeps.contains(.seconds(5)) }
+        try await resume(clock: clock, duration: .seconds(3))
+        try await waitForState(session, .offline)
         #expect(old.liveness.lastPeerResponse.sequence == oldResponse.sequence)
         current.ping.complete(error: nil)
         await session.disconnect()
@@ -575,7 +585,7 @@ struct RemoteSessionControllerTests {
         let socket = SamsungPeerFixture()
         let clock = ManualRemoteSessionClock()
         let driver = SamsungLivenessDriver(tv: tv, sockets: [socket])
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver, clock: clock,
             configuration: testConfiguration(reconnectDelays: [], healthCheckInterval: .seconds(5)))
         await session.connect(to: tv.connectionTarget)
@@ -583,16 +593,16 @@ struct RemoteSessionControllerTests {
         let response = socket.liveness.lastPeerResponse
         try await session.send(.up)
         try await session.send(.down)
-        await advanceSamsungPolls(clock)
-        await waitUntil { socket.ping.hasPendingCallback }
+        try await advanceSamsungPolls(clock)
+        try await socket.ping.waitForCallback()
         try await session.send(.left)
         try await session.send(.right)
         #expect(socket.liveness.lastPeerResponse.sequence == response.sequence)
         #expect(await driver.sentCommands == [.up, .down, .left, .right])
 
-        await waitUntil { await clock.pendingSleeps.contains(.seconds(5)) }
-        await resume(clock: clock, duration: .seconds(3))
-        await waitUntil { await session.state == .offline }
+        try await clock.changes.wait { await clock.pendingSleeps.contains(.seconds(5)) }
+        try await resume(clock: clock, duration: .seconds(3))
+        try await waitForState(session, .offline)
         socket.ping.complete(error: nil)
         await session.disconnect()
     }
@@ -605,23 +615,26 @@ struct RemoteSessionControllerTests {
         let socket = SamsungPeerFixture()
         let clock = ManualRemoteSessionClock()
         let driver = SamsungLivenessDriver(tv: powered, sockets: [socket], stallsObservation: true)
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver, clock: clock,
             configuration: testConfiguration(reconnectDelays: [], healthCheckInterval: .seconds(5)))
         await session.connect(to: powered.connectionTarget)
 
         for poll in 1...2 {
             let previousResponse = socket.liveness.lastPeerResponse
-            await advanceSamsungPolls(clock)
-            await waitUntil { socket.ping.hasPendingCallback }
-            await waitUntil { await driver.observationCalls == poll }
-            await waitUntil { await clock.pendingSleeps.filter { $0 == .seconds(3) }.count == 2 }
+            try await advanceSamsungPolls(clock)
+            try await socket.ping.waitForCallback()
+            try await driver.changes.wait { await driver.observationCalls == poll }
+            try await clock.changes.wait { await clock.pendingSleeps.filter { $0 == .seconds(3) }.count == 2 }
             socket.ping.complete(error: nil)
-            await waitUntil { socket.liveness.lastPeerResponse.sequence > previousResponse.sequence }
-            await waitUntil { await clock.pendingSleeps.filter { $0 == .seconds(3) }.count == 1 }
-            await resume(clock: clock, duration: .seconds(3))
-            await waitUntil { await driver.expiredObservations == poll }
-            await waitUntil { await session.state == .connected(base) }
+            try await clock.changes.wait {
+                let pending = await clock.pendingSleeps
+                return socket.liveness.lastPeerResponse.sequence > previousResponse.sequence
+                    && pending.filter { $0 == .seconds(3) }.count == 1
+            }
+            try await resume(clock: clock, duration: .seconds(3))
+            try await driver.changes.wait { await driver.expiredObservations == poll }
+            try await waitForState(session, .connected(base))
         }
         #expect(!socket.liveness.isClosed)
         try await session.send(.select)
@@ -629,10 +642,10 @@ struct RemoteSessionControllerTests {
         await session.disconnect()
     }
 
-    private func advanceSamsungPolls(_ clock: ManualRemoteSessionClock) async {
-        await waitUntil { await clock.pendingSleeps.filter { $0 == .seconds(5) }.count == 2 }
-        await resume(clock: clock, duration: .seconds(5))
-        await resume(clock: clock, duration: .seconds(5))
+    private func advanceSamsungPolls(_ clock: ManualRemoteSessionClock) async throws {
+        try await clock.changes.wait { await clock.pendingSleeps.filter { $0 == .seconds(5) }.count == 2 }
+        try await resume(clock: clock, duration: .seconds(5))
+        try await resume(clock: clock, duration: .seconds(5))
     }
 
     @MainActor
@@ -647,7 +660,7 @@ struct RemoteSessionControllerTests {
         let driver = MockRemoteSessionDriver(outcomes: [])
 
         let store = RemoteSessionStore(
-            controller: RemoteSessionController(driver: driver, initialState: initialState),
+            controller: makeTestSession(driver: driver, initialState: initialState),
             initialState: initialState
         )
 
@@ -661,7 +674,7 @@ struct RemoteSessionControllerTests {
     @Test("A delayed saved query cannot replace an in-progress manual connection")
     func delayedRestorationDoesNotReplaceManualConnection() async throws {
         let driver = SuspendedRemoteSessionDriver(announcesPairing: true)
-        let store = RemoteSessionStore(controller: RemoteSessionController(driver: driver))
+        let store = RemoteSessionStore(controller: makeTestSession(driver: driver))
         let restoration = SavedTVRestorationCoordinator()
         let savedTV = SavedTV(
             reportedDeviceID: "saved-tv",
@@ -674,8 +687,9 @@ struct RemoteSessionControllerTests {
         let manualConnection = Task { @MainActor in
             await store.connect(to: "192.168.10.20")
         }
-        _ = await starts.next()
-        await waitUntil { @MainActor in store.state == .pairing }
+        trackTestTask(manualConnection)
+        try #require(await starts.next() != nil)
+        try await waitForObservedState { store.state == .pairing }
         var restorationConnections = 0
 
         await restoration.restore(
@@ -689,7 +703,7 @@ struct RemoteSessionControllerTests {
         #expect(await driver.connectionStartCount == 1)
         manualConnection.cancel()
         await manualConnection.value
-        await waitUntil { @MainActor in store.state == .offline }
+        try await waitForObservedState { store.state == .offline }
         #expect(await driver.connectionStartCount == 1)
     }
 
@@ -704,7 +718,7 @@ struct RemoteSessionControllerTests {
         let driver = MockRemoteSessionDriver(
             outcomes: [.success(tv: samsungTV, announcesPairing: false)]
         )
-        let controller = RemoteSessionController(driver: driver)
+        let controller = makeTestSession(driver: driver)
         let sonyTarget = TVConnectionTarget(
             brand: .sony,
             reportedDeviceID: "synthetic-sony",
@@ -728,7 +742,7 @@ struct RemoteSessionControllerTests {
         let driver = MockRemoteSessionDriver(
             outcomes: [.success(tv: tv, announcesPairing: false)]
         )
-        let controller = RemoteSessionController(driver: driver)
+        let controller = makeTestSession(driver: driver)
         let target = TVConnectionTarget(
             brand: .samsung,
             reportedDeviceID: "discovered-identity",
@@ -745,12 +759,13 @@ struct RemoteSessionControllerTests {
     @Test("A mismatched target cancels an active connection and cannot reconnect it")
     func mismatchCancelsActiveConnectionAndClearsReconnectTarget() async throws {
         let driver = SuspendedRemoteSessionDriver()
-        let controller = RemoteSessionController(driver: driver)
+        let controller = makeTestSession(driver: driver)
         var starts = driver.connectionStarts.makeAsyncIterator()
         let initialConnection = Task {
             await controller.connect(to: "192.168.10.20")
         }
-        _ = await starts.next()
+        trackTestTask(initialConnection)
+        try #require(await starts.next() != nil)
         let sonyTarget = TVConnectionTarget(
             brand: .sony,
             reportedDeviceID: "synthetic-sony",
@@ -776,10 +791,10 @@ struct RemoteSessionControllerTests {
         let driver = MockRemoteSessionDriver(
             outcomes: [.success(tv: tv, announcesPairing: false)]
         )
-        let store = RemoteSessionStore(controller: RemoteSessionController(driver: driver))
+        let store = RemoteSessionStore(controller: makeTestSession(driver: driver))
 
         await store.connect(to: tv.address.rawValue)
-        await waitUntil { @MainActor in store.state == .connected(tv) }
+        try await waitForObservedState { store.state == .connected(tv) }
 
         #expect(store.connectedTV == tv)
         #expect(store.lastConnectedTV == tv)
@@ -798,7 +813,7 @@ struct RemoteSessionControllerTests {
                 .success(tv: tv, announcesPairing: false),
             ]
         )
-        let controller = RemoteSessionController(
+        let controller = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(
@@ -814,7 +829,8 @@ struct RemoteSessionControllerTests {
                 timeout: .seconds(30)
             )
         }
-        await resume(clock: clock, duration: .seconds(4))
+        trackTestTask(connection)
+        try await resume(clock: clock, duration: .seconds(4))
         let connectedTV = try await connection.value
 
         #expect(connectedTV == tv)
@@ -840,9 +856,10 @@ struct RemoteSessionControllerTests {
                 .success(tv: selectedTV, announcesPairing: false),
             ]
         )
-        let store = RemoteSessionStore(controller: RemoteSessionController(driver: driver))
+        let store = RemoteSessionStore(
+            controller: makeTestSession(driver: driver), connectionWaitClock: ManualRemoteSessionClock())
         await store.connect(to: previousTV.connectionTarget)
-        await waitUntil { @MainActor in store.connectedTV == previousTV }
+        try await waitForObservedState { store.connectedTV == previousTV }
 
         let result = try await store.connectAndWait(
             to: selectedTV.connectionTarget,
@@ -851,7 +868,7 @@ struct RemoteSessionControllerTests {
 
         #expect(result == selectedTV)
         // The store projects controller state asynchronously; wait for that projection.
-        await waitUntil { @MainActor in store.connectedTV == selectedTV }
+        try await waitForObservedState { store.connectedTV == selectedTV }
         #expect(store.connectedTV == selectedTV)
     }
 
@@ -860,7 +877,7 @@ struct RemoteSessionControllerTests {
     func storeConnectionWaitTimesOut() async throws {
         let clock = ManualRemoteSessionClock()
         let driver = SuspendedRemoteSessionDriver()
-        let controller = RemoteSessionController(
+        let controller = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(
@@ -877,8 +894,9 @@ struct RemoteSessionControllerTests {
                 timeout: .seconds(2)
             )
         }
-        _ = await starts.next()
-        await resume(clock: clock, duration: .seconds(2))
+        trackTestTask(connection)
+        try #require(await starts.next() != nil)
+        try await resume(clock: clock, duration: .seconds(2))
 
         await #expect(throws: RemoteSessionControllerError.timedOut(.connect)) {
             try await connection.value
@@ -890,7 +908,8 @@ struct RemoteSessionControllerTests {
     @Test("Cancelling the observable store wait cancels its initial connection")
     func cancellingStoreConnectionWaitStopsConnection() async throws {
         let driver = SuspendedRemoteSessionDriver()
-        let store = RemoteSessionStore(controller: RemoteSessionController(driver: driver))
+        let store = RemoteSessionStore(
+            controller: makeTestSession(driver: driver), connectionWaitClock: ManualRemoteSessionClock())
         var starts = driver.connectionStarts.makeAsyncIterator()
 
         let connection = Task {
@@ -899,7 +918,8 @@ struct RemoteSessionControllerTests {
                 timeout: .seconds(30)
             )
         }
-        _ = await starts.next()
+        trackTestTask(connection)
+        try #require(await starts.next() != nil)
         connection.cancel()
 
         await #expect(throws: CancellationError.self) {
@@ -919,18 +939,18 @@ struct RemoteSessionControllerTests {
                 .success(tv: tv, announcesPairing: false),
             ]
         )
-        let store = RemoteSessionStore(controller: RemoteSessionController(driver: driver))
+        let store = RemoteSessionStore(controller: makeTestSession(driver: driver))
 
         await store.connect(to: tv.address.rawValue)
-        await waitUntil { @MainActor in store.state == .connected(tv) }
+        try await waitForObservedState { store.state == .connected(tv) }
         await store.disconnect()
-        await waitUntil { @MainActor in store.state == .idle }
+        try await waitForObservedState { store.state == .idle }
         #expect(store.lastConnectedTV == nil)
 
         await store.connect(to: tv.address.rawValue)
-        await waitUntil { @MainActor in store.state == .connected(tv) }
+        try await waitForObservedState { store.state == .connected(tv) }
         try await store.forgetPairing(for: tv.address.rawValue)
-        await waitUntil { @MainActor in store.state == .idle }
+        try await waitForObservedState { store.state == .idle }
         #expect(store.lastConnectedTV == nil)
     }
 
@@ -944,10 +964,10 @@ struct RemoteSessionControllerTests {
             model: "TEST_MODEL_A"
         )
         let driver = CredentialRemovalFailureDriver(tv: tv)
-        let store = RemoteSessionStore(controller: RemoteSessionController(driver: driver))
+        let store = RemoteSessionStore(controller: makeTestSession(driver: driver))
 
         await store.connect(to: tv.address.rawValue)
-        await waitUntil { @MainActor in store.state == .connected(tv) }
+        try await waitForObservedState { store.state == .connected(tv) }
         await #expect(throws: SyntheticForgetError.self) {
             try await store.removePairingCredential(
                 for: "192.168.10.21",
@@ -973,7 +993,7 @@ struct RemoteSessionControllerTests {
             outcomes: [.success(tv: tv, announcesPairing: false)]
         )
         let store = RemoteSessionStore(
-            controller: RemoteSessionController(driver: driver),
+            controller: makeTestSession(driver: driver),
             beforeProjectingState: { state in
                 await projectionGate.waitBeforeProjection(of: state)
             }
@@ -981,10 +1001,10 @@ struct RemoteSessionControllerTests {
         var connectedProjections = projectionGate.connectedProjections.makeAsyncIterator()
 
         await store.connect(to: tv.address.rawValue)
-        _ = await connectedProjections.next()
+        try #require(await connectedProjections.next() != nil)
         await store.disconnect(clearRememberedTV: false)
         await projectionGate.releaseConnectedProjection()
-        await waitUntil { @MainActor in store.state == .idle }
+        try await waitForObservedState { store.state == .idle }
 
         #expect(store.lastConnectedTV == nil)
         #expect(!store.canSendCommands)
@@ -1005,7 +1025,7 @@ struct RemoteSessionControllerTests {
             ]
         )
         let store = RemoteSessionStore(
-            controller: RemoteSessionController(driver: driver),
+            controller: makeTestSession(driver: driver),
             beforeProjectingState: { state in
                 await projectionGate.waitBeforeProjection(of: state)
             }
@@ -1013,16 +1033,16 @@ struct RemoteSessionControllerTests {
         var connectedProjections = projectionGate.connectedProjections.makeAsyncIterator()
 
         await store.connect(to: oldTV.address.rawValue)
-        _ = await connectedProjections.next()
+        try #require(await connectedProjections.next() != nil)
         await store.disconnect(clearRememberedTV: false)
         await store.connect(to: newTV.address.rawValue)
 
         await projectionGate.releaseConnectedProjection()
-        _ = await connectedProjections.next()
+        try #require(await connectedProjections.next() != nil)
         #expect(store.lastConnectedTV == nil)
 
         await projectionGate.releaseConnectedProjection()
-        await waitUntil { @MainActor in store.state == .connected(newTV) }
+        try await waitForObservedState { store.state == .connected(newTV) }
         #expect(store.lastConnectedTV == newTV)
     }
 
@@ -1034,12 +1054,12 @@ struct RemoteSessionControllerTests {
         let driver = MockRemoteSessionDriver(
             outcomes: [.success(tv: tv, announcesPairing: false)]
         )
-        let store = RemoteSessionStore(controller: RemoteSessionController(driver: driver))
+        let store = RemoteSessionStore(controller: makeTestSession(driver: driver))
         await store.connect(to: tv.address.rawValue)
-        await waitUntil { @MainActor in store.state == .connected(tv) }
+        try await waitForObservedState { store.state == .connected(tv) }
 
         await store.disconnect(clearRememberedTV: false)
-        await waitUntil { @MainActor in store.state == .idle }
+        try await waitForObservedState { store.state == .idle }
 
         #expect(store.state == .idle)
         #expect(store.lastConnectedTV == tv)
@@ -1049,7 +1069,7 @@ struct RemoteSessionControllerTests {
     @Test("Forgetting pairing clears the session before removing its credential")
     func forgetPairingClearsSession() async throws {
         let driver = MockRemoteSessionDriver(outcomes: [.failure(.denied)])
-        let session = RemoteSessionController(driver: driver)
+        let session = makeTestSession(driver: driver)
 
         await session.connect(to: "192.168.10.20")
         try await session.forgetPairing(for: "192.168.10.20")
@@ -1063,14 +1083,15 @@ struct RemoteSessionControllerTests {
         let tv = try testTV(
             address: "192.168.10.20", reportedDeviceID: "synthetic-tv-a", model: "TEST_MODEL_A")
         let driver = SuspendedForgetRemoteSessionDriver(tv: tv)
-        let session = RemoteSessionController(driver: driver)
+        let session = makeTestSession(driver: driver)
         await session.connect(to: tv.address.rawValue)
         var starts = driver.forgetStarts.makeAsyncIterator()
 
         let forgetting = Task {
             try await session.forgetPairing(for: tv.address.rawValue)
         }
-        _ = await starts.next()
+        trackTestTask(forgetting)
+        try #require(await starts.next() != nil)
 
         #expect(await session.state == .idle)
         do {
@@ -1095,17 +1116,19 @@ struct RemoteSessionControllerTests {
         let tv = try testTV(
             address: "192.168.10.20", reportedDeviceID: "synthetic-tv-a", model: "TEST_MODEL_A")
         let driver = SuspendedForgetRemoteSessionDriver(tv: tv)
-        let session = RemoteSessionController(driver: driver)
+        let session = makeTestSession(driver: driver)
         await session.connect(to: tv.address.rawValue)
         var starts = driver.forgetStarts.makeAsyncIterator()
 
         let forgetting = Task {
             try await session.forgetPairing(for: tv.address.rawValue)
         }
-        _ = await starts.next()
+        trackTestTask(forgetting)
+        try #require(await starts.next() != nil)
         let reconnecting = Task {
             await session.connect(to: tv.address.rawValue)
         }
+        trackTestTask(reconnecting)
 
         await driver.completeForget()
         try await forgetting.value
@@ -1120,7 +1143,7 @@ struct RemoteSessionControllerTests {
         let tv = try testTV(
             address: "192.168.10.20", reportedDeviceID: "synthetic-tv-a", model: "TEST_MODEL_A")
         let driver = ControlledPairingRemovalDriver(tv: tv)
-        let session = RemoteSessionController(driver: driver)
+        let session = makeTestSession(driver: driver)
         await session.connect(to: tv.address.rawValue)
         var disconnectStarts = driver.disconnectStarts.makeAsyncIterator()
         var forgetStarts = driver.forgetStarts.makeAsyncIterator()
@@ -1128,13 +1151,15 @@ struct RemoteSessionControllerTests {
         let firstRemoval = Task {
             try await session.forgetPairing(for: tv.address.rawValue)
         }
-        _ = await disconnectStarts.next()
+        trackTestTask(firstRemoval)
+        try #require(await disconnectStarts.next() != nil)
         let reconnecting = Task {
             await session.connect(to: tv.address.rawValue)
         }
+        trackTestTask(reconnecting)
 
         await driver.completeDisconnect()
-        _ = await forgetStarts.next()
+        try #require(await forgetStarts.next() != nil)
         #expect(
             await driver.callLog == [
                 "connect", "disconnect-start", "disconnect-finish", "forget-start",
@@ -1157,14 +1182,15 @@ struct RemoteSessionControllerTests {
         let tv = try testTV(
             address: "192.168.10.20", reportedDeviceID: "synthetic-tv-a", model: "TEST_MODEL_A")
         let driver = ControlledPairingRemovalDriver(tv: tv)
-        let session = RemoteSessionController(driver: driver)
+        let session = makeTestSession(driver: driver)
         await session.connect(to: tv.address.rawValue)
         var disconnectStarts = driver.disconnectStarts.makeAsyncIterator()
 
         let removal = Task {
             try await session.forgetPairing(for: tv.address.rawValue)
         }
-        _ = await disconnectStarts.next()
+        trackTestTask(removal)
+        try #require(await disconnectStarts.next() != nil)
         removal.cancel()
         await #expect(throws: CancellationError.self) {
             try await removal.value
@@ -1186,7 +1212,7 @@ struct RemoteSessionControllerTests {
             address: "192.168.10.20", reportedDeviceID: "synthetic-tv-a", model: "TEST_MODEL_A")
         let clock = ManualRemoteSessionClock()
         let driver = ControlledPairingRemovalDriver(tv: tv)
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(
@@ -1200,22 +1226,24 @@ struct RemoteSessionControllerTests {
         let removal = Task {
             try await session.forgetPairing(for: tv.address.rawValue)
         }
-        _ = await disconnectStarts.next()
-        await resume(clock: clock, duration: .seconds(4))
+        trackTestTask(removal)
+        try #require(await disconnectStarts.next() != nil)
+        try await resume(clock: clock, duration: .seconds(4))
         await #expect(throws: RemoteSessionControllerError.timedOut(.disconnect)) {
             try await removal.value
         }
         #expect(await driver.callLog == ["connect", "disconnect-start"])
 
         await driver.completeDisconnect()
-        await waitUntil {
+        try await driver.changes.wait {
             await driver.callLog == ["connect", "disconnect-start", "disconnect-finish"]
         }
         var forgetStarts = driver.forgetStarts.makeAsyncIterator()
         let retry = Task {
             try await session.forgetPairing(for: tv.address.rawValue)
         }
-        _ = await forgetStarts.next()
+        trackTestTask(retry)
+        try #require(await forgetStarts.next() != nil)
         await driver.completeForget()
         try await retry.value
     }
@@ -1225,7 +1253,7 @@ struct RemoteSessionControllerTests {
         let tv = try testTV(
             address: "192.168.10.20", reportedDeviceID: "synthetic-tv-a", model: "TEST_MODEL_A")
         let driver = ControlledPairingRemovalDriver(tv: tv)
-        let session = RemoteSessionController(driver: driver)
+        let session = makeTestSession(driver: driver)
         await session.connect(to: tv.address.rawValue)
         var disconnectStarts = driver.disconnectStarts.makeAsyncIterator()
         var forgetStarts = driver.forgetStarts.makeAsyncIterator()
@@ -1233,18 +1261,20 @@ struct RemoteSessionControllerTests {
         let firstRemoval = Task {
             try await session.forgetPairing(for: tv.address.rawValue)
         }
-        _ = await disconnectStarts.next()
+        trackTestTask(firstRemoval)
+        try #require(await disconnectStarts.next() != nil)
         let secondRemoval = Task {
             try await session.forgetPairing(for: tv.address.rawValue)
         }
+        trackTestTask(secondRemoval)
 
         await driver.completeDisconnect()
-        _ = await forgetStarts.next()
+        try #require(await forgetStarts.next() != nil)
         #expect(await driver.callLog.filter { $0 == "forget-start" }.count == 1)
         await driver.completeForget()
         try await firstRemoval.value
 
-        _ = await forgetStarts.next()
+        try #require(await forgetStarts.next() != nil)
         await driver.completeForget()
         try await secondRemoval.value
 
@@ -1262,7 +1292,7 @@ struct RemoteSessionControllerTests {
             address: "192.168.10.20", reportedDeviceID: "synthetic-tv-a", model: "TEST_MODEL_A")
         let clock = ManualRemoteSessionClock()
         let driver = ControlledPairingRemovalDriver(tv: tv)
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(
@@ -1275,9 +1305,10 @@ struct RemoteSessionControllerTests {
         let forgetting = Task {
             try await session.forgetPairing(for: tv.address.rawValue)
         }
-        _ = await forgetStarts.next()
+        trackTestTask(forgetting)
+        try #require(await forgetStarts.next() != nil)
 
-        await resume(clock: clock, duration: .seconds(4))
+        try await resume(clock: clock, duration: .seconds(4))
         await #expect(throws: RemoteSessionControllerError.timedOut(.forgetPairing)) {
             try await forgetting.value
         }
@@ -1285,14 +1316,16 @@ struct RemoteSessionControllerTests {
         let retryingRemoval = Task {
             try await session.forgetPairing(for: tv.address.rawValue)
         }
+        trackTestTask(retryingRemoval)
         let reconnecting = Task {
             await session.connect(to: tv.address.rawValue)
         }
-        await waitUntil {
+        trackTestTask(reconnecting)
+        try await clock.changes.wait {
             await clock.pendingSleeps.filter { $0 == .seconds(4) }.count == 2
         }
-        await resume(clock: clock, duration: .seconds(4))
-        await resume(clock: clock, duration: .seconds(4))
+        try await resume(clock: clock, duration: .seconds(4))
+        try await resume(clock: clock, duration: .seconds(4))
         await #expect(throws: RemoteSessionControllerError.timedOut(.forgetPairing)) {
             try await retryingRemoval.value
         }
@@ -1301,12 +1334,13 @@ struct RemoteSessionControllerTests {
         #expect(await session.state == .failed(.timedOut(.forgetPairing)))
         #expect(await driver.callLog == ["forget-start"])
         await driver.completeForget()
-        await waitUntil { await driver.callLog == ["forget-start", "forget-finish"] }
+        try await driver.changes.wait { await driver.callLog == ["forget-start", "forget-finish"] }
 
         let successfulRetry = Task {
             try await session.forgetPairing(for: tv.address.rawValue)
         }
-        _ = await forgetStarts.next()
+        trackTestTask(successfulRetry)
+        try #require(await forgetStarts.next() != nil)
         await driver.completeForget()
         try await successfulRetry.value
 
@@ -1324,17 +1358,19 @@ struct RemoteSessionControllerTests {
         let tv = try testTV(
             address: "192.168.10.20", reportedDeviceID: "synthetic-tv-a", model: "TEST_MODEL_A")
         let driver = SuspendedForgetRemoteSessionDriver(tv: tv)
-        let session = RemoteSessionController(driver: driver)
+        let session = makeTestSession(driver: driver)
         await session.connect(to: tv.address.rawValue)
         var starts = driver.forgetStarts.makeAsyncIterator()
 
         let forgetting = Task {
             try await session.forgetPairing(for: tv.address.rawValue)
         }
-        _ = await starts.next()
+        trackTestTask(forgetting)
+        try #require(await starts.next() != nil)
         let reconnecting = Task {
             await session.connect(to: tv.address.rawValue)
         }
+        trackTestTask(reconnecting)
         forgetting.cancel()
 
         await #expect(throws: CancellationError.self) {
@@ -1352,7 +1388,7 @@ struct RemoteSessionControllerTests {
         let driver = MockRemoteSessionDriver(
             outcomes: [.success(tv: tv, announcesPairing: true)]
         )
-        let session = RemoteSessionController(driver: driver)
+        let session = makeTestSession(driver: driver)
         let states = await session.states()
         let recordedStates = Task {
             var values: [RemoteSessionState] = []
@@ -1362,6 +1398,7 @@ struct RemoteSessionControllerTests {
             }
             return values
         }
+        trackTestTask(recordedStates)
 
         await session.connect(to: tv.address.rawValue)
 
@@ -1377,7 +1414,7 @@ struct RemoteSessionControllerTests {
         let driver = MockRemoteSessionDriver(
             outcomes: [.success(tv: tv, announcesPairing: false)]
         )
-        let session = RemoteSessionController(driver: driver)
+        let session = makeTestSession(driver: driver)
         await session.connect(to: tv.address.rawValue)
 
         try await session.sendText(RemoteTextInput("Håfa"))
@@ -1388,7 +1425,7 @@ struct RemoteSessionControllerTests {
 
     @Test("Text input is rejected when the TV is offline")
     func offlineSessionRejectsText() async throws {
-        let session = RemoteSessionController(driver: MockRemoteSessionDriver(outcomes: []))
+        let session = makeTestSession(driver: MockRemoteSessionDriver(outcomes: []))
 
         await #expect(throws: RemoteSessionControllerError.notConnected) {
             try await session.sendText(RemoteTextInput("Håfa"))
@@ -1400,20 +1437,22 @@ struct RemoteSessionControllerTests {
         let tv = try testTV(
             address: "192.168.10.20", reportedDeviceID: "synthetic-tv-a", model: "TEST_MODEL_A")
         let driver = SuspendedTextRemoteSessionDriver(tv: tv)
-        let session = RemoteSessionController(driver: driver)
+        let session = makeTestSession(driver: driver)
         await session.connect(to: tv.address.rawValue)
         var starts = driver.textStarts.makeAsyncIterator()
 
         let sending = Task {
             try await session.sendText(RemoteTextInput("Håfa"))
         }
-        _ = await starts.next()
+        trackTestTask(sending)
+        try #require(await starts.next() != nil)
         sending.cancel()
 
         await #expect(throws: CancellationError.self) {
             try await sending.value
         }
         #expect(await session.state == .connected(tv))
+        try await driver.changes.wait { await driver.cancelledTextCount == 1 }
         #expect(await driver.cancelledTextCount == 1)
     }
 
@@ -1429,7 +1468,7 @@ struct RemoteSessionControllerTests {
             ],
             textSendError: .unavailable
         )
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(reconnectDelays: [.seconds(5)])
@@ -1441,8 +1480,8 @@ struct RemoteSessionControllerTests {
         }
         #expect(await session.state == .reconnecting(attempt: 1))
 
-        await resume(clock: clock, duration: .seconds(5))
-        await waitUntil { await session.state == .connected(tv) }
+        try await resume(clock: clock, duration: .seconds(5))
+        try await waitForState(session, .connected(tv))
         #expect(await driver.connectCallCount == 2)
         #expect(await session.state == .connected(tv))
     }
@@ -1450,7 +1489,7 @@ struct RemoteSessionControllerTests {
     @Test("Denied pairing is distinct from an offline TV")
     func deniedPairingHasDedicatedState() async {
         let driver = MockRemoteSessionDriver(outcomes: [.failure(.denied)])
-        let session = RemoteSessionController(driver: driver)
+        let session = makeTestSession(driver: driver)
 
         await session.connect(to: "192.168.10.20")
 
@@ -1460,7 +1499,7 @@ struct RemoteSessionControllerTests {
     @Test("A rejected saved pairing retains its distinct recovery state")
     func rejectedSavedPairingHasDedicatedState() async {
         let driver = MockRemoteSessionDriver(outcomes: [.failure(.savedPairingRejected)])
-        let session = RemoteSessionController(driver: driver)
+        let session = makeTestSession(driver: driver)
 
         await session.connect(to: "192.168.10.20")
 
@@ -1470,7 +1509,7 @@ struct RemoteSessionControllerTests {
     @Test("A changed TV certificate requires deliberate pairing repair")
     func changedCertificateHasDedicatedState() async {
         let driver = MockRemoteSessionDriver(outcomes: [.failure(.certificateChanged)])
-        let session = RemoteSessionController(driver: driver)
+        let session = makeTestSession(driver: driver)
 
         await session.connect(to: "192.168.10.20")
 
@@ -1480,7 +1519,7 @@ struct RemoteSessionControllerTests {
     @Test("A changed Vizio identity requires deliberate pairing repair")
     func changedVizioIdentityHasDedicatedState() async {
         let driver = MockRemoteSessionDriver(outcomes: [.failure(.vizioIdentityChanged)])
-        let session = RemoteSessionController(driver: driver)
+        let session = makeTestSession(driver: driver)
 
         await session.connect(to: "192.168.10.20")
 
@@ -1490,7 +1529,7 @@ struct RemoteSessionControllerTests {
     @Test("An unreadable Vizio identity response explains the recovery action")
     func unreadableVizioIdentityHasDedicatedFailure() async {
         let driver = MockRemoteSessionDriver(outcomes: [.failure(.vizioUnrecognizedDeviceInfo)])
-        let session = RemoteSessionController(driver: driver)
+        let session = makeTestSession(driver: driver)
 
         await session.connect(to: "192.168.10.20")
 
@@ -1500,7 +1539,7 @@ struct RemoteSessionControllerTests {
     @Test("Unsupported token authentication has a dedicated state")
     func unsupportedTVHasDedicatedState() async {
         let driver = MockRemoteSessionDriver(outcomes: [.failure(.unsupported)])
-        let session = RemoteSessionController(driver: driver)
+        let session = makeTestSession(driver: driver)
 
         await session.connect(to: "192.168.10.20")
 
@@ -1526,7 +1565,7 @@ struct RemoteSessionControllerTests {
                 .success(tv: tv, announcesPairing: false),
             ]
         )
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(reconnectDelays: [.seconds(2)])
@@ -1535,19 +1574,19 @@ struct RemoteSessionControllerTests {
         await session.connect(to: tv.address.rawValue)
 
         #expect(await session.state == .reconnecting(attempt: 1))
-        await resume(clock: clock, duration: .seconds(2))
-        await waitUntil { await session.state == .connected(tv) }
+        try await resume(clock: clock, duration: .seconds(2))
+        try await waitForState(session, .connected(tv))
         #expect(await driver.connectCallCount == 2)
     }
 
     @Test("Reconnect attempts stop after the configured bound")
-    func reconnectAttemptsAreBounded() async {
+    func reconnectAttemptsAreBounded() async throws {
         let clock = ManualRemoteSessionClock()
         let driver = MockRemoteSessionDriver(
             outcomes: [.failure(.offline), .failure(.offline), .failure(.offline)]
         )
         let configuration = testConfiguration(reconnectDelays: [.seconds(1), .seconds(2)])
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: configuration
@@ -1556,12 +1595,12 @@ struct RemoteSessionControllerTests {
         await session.connect(to: "192.168.10.20")
         #expect(await session.state == .reconnecting(attempt: 1))
 
-        await resume(clock: clock, duration: .seconds(1))
-        await waitUntil { await driver.connectCallCount == 2 }
-        await resume(clock: clock, duration: .seconds(2))
-        await waitUntil { await driver.connectCallCount == 3 }
-        await waitUntil { await session.state == .offline }
-        await waitUntil { await clock.pendingSleeps.isEmpty }
+        try await resume(clock: clock, duration: .seconds(1))
+        try await driver.changes.wait { await driver.connectCallCount == 2 }
+        try await resume(clock: clock, duration: .seconds(2))
+        try await driver.changes.wait { await driver.connectCallCount == 3 }
+        try await waitForState(session, .offline)
+        try await clock.changes.wait { await clock.pendingSleeps.isEmpty }
 
         #expect(await session.state == .offline)
         #expect(await driver.connectCallCount == 3)
@@ -1575,14 +1614,12 @@ struct RemoteSessionControllerTests {
             reportedDeviceID: "synthetic-tv-a",
             model: "TEST_MODEL_A"
         )
-        let (registeredSleeps, sleepRegistration) = AsyncStream<Duration>.makeStream()
-        defer { sleepRegistration.finish() }
-        let clock = ManualRemoteSessionClock(onSleepRegistered: { sleepRegistration.yield($0) })
+        let clock = ManualRemoteSessionClock()
         let driver = MockRemoteSessionDriver(
             outcomes: [.success(tv: tv, announcesPairing: false)],
             healthFailures: [.unavailable]
         )
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(
@@ -1594,12 +1631,11 @@ struct RemoteSessionControllerTests {
         )
 
         await session.connect(to: tv.address.rawValue)
-        await resume(clock: clock, duration: .seconds(5))
+        try await resume(clock: clock, duration: .seconds(5))
         // The mock call begins before the controller handles its failure. Wait for
         // the durable retry registration, rather than racing a short polling deadline.
         // Three seconds uniquely identifies this retry; teardown uses one second.
-        let retry = await registeredSleeps.first { $0 == .seconds(3) }
-        #expect(retry == .seconds(3))
+        try await clock.changes.wait { await clock.pendingSleeps.contains(.seconds(3)) }
 
         #expect(await session.state == .connected(tv))
         #expect(await driver.healthCheckCallCount == 1)
@@ -1620,7 +1656,7 @@ struct RemoteSessionControllerTests {
         let driver = MockRemoteSessionDriver(
             outcomes: [.success(tv: tv, announcesPairing: false)]
         )
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(
@@ -1632,8 +1668,8 @@ struct RemoteSessionControllerTests {
 
         await session.connect(to: tv.address.rawValue)
         for probe in 1...20 {
-            await resume(clock: clock, duration: .seconds(5))
-            await waitUntil { await driver.healthCheckCallCount == probe }
+            try await resume(clock: clock, duration: .seconds(5))
+            try await driver.changes.wait { await driver.healthCheckCallCount == probe }
             if probe.isMultiple(of: 4) {
                 try await session.send(.select)
             }
@@ -1661,7 +1697,7 @@ struct RemoteSessionControllerTests {
             ],
             healthFailures: [.unavailable, .unavailable]
         )
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(
@@ -1672,19 +1708,19 @@ struct RemoteSessionControllerTests {
         )
 
         await session.connect(to: tv.address.rawValue)
-        await resume(clock: clock, duration: .seconds(5))
-        await waitUntil { await driver.healthCheckCallCount == 1 }
+        try await resume(clock: clock, duration: .seconds(5))
+        try await driver.changes.wait { await driver.healthCheckCallCount == 1 }
         #expect(await session.state == .connected(tv))
 
-        await resume(clock: clock, duration: .seconds(1))
-        await waitUntil { await session.state == .reconnecting(attempt: 1) }
-        await waitUntil { await driver.activeSessionDisconnectCallCount == 1 }
+        try await resume(clock: clock, duration: .seconds(1))
+        try await waitForState(session, .reconnecting(attempt: 1))
+        try await driver.changes.wait { await driver.activeSessionDisconnectCallCount == 1 }
         #expect(await driver.healthCheckCallCount == 2)
         #expect(await driver.activeSessionDisconnectCallCount == 1)
 
-        await waitUntil { await clock.pendingSleeps.contains(.seconds(2)) }
-        await resume(clock: clock, duration: .seconds(2))
-        await waitUntil { await session.state == .connected(tv) }
+        try await clock.changes.wait { await clock.pendingSleeps.contains(.seconds(2)) }
+        try await resume(clock: clock, duration: .seconds(2))
+        try await waitForState(session, .connected(tv))
         #expect(await driver.connectCallCount == 2)
         await session.disconnect()
     }
@@ -1698,7 +1734,7 @@ struct RemoteSessionControllerTests {
         )
         let clock = ManualRemoteSessionClock()
         let driver = SuspendedHealthRemoteSessionDriver(televisions: [tv])
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(
@@ -1708,15 +1744,15 @@ struct RemoteSessionControllerTests {
             )
         )
         await session.connect(to: tv.address.rawValue)
-        await resume(clock: clock, duration: .seconds(5))
+        try await resume(clock: clock, duration: .seconds(5))
         var starts = driver.healthCheckStarts.makeAsyncIterator()
-        _ = await starts.next()
+        try #require(await starts.next() != nil)
 
-        await resume(clock: clock, duration: .seconds(9))
-        await waitUntil { await driver.cancelledHealthCheckCount == 1 }
+        try await resume(clock: clock, duration: .seconds(9))
+        try await driver.changes.wait { await driver.cancelledHealthCheckCount == 1 }
 
         #expect(await session.state == .connected(tv))
-        await waitUntil { await clock.pendingSleeps.contains(.seconds(1)) }
+        try await clock.changes.wait { await clock.pendingSleeps.contains(.seconds(1)) }
         #expect(!(await clock.pendingSleeps.contains(.seconds(2))))
         await session.disconnect()
     }
@@ -1733,7 +1769,7 @@ struct RemoteSessionControllerTests {
             outcomes: [.success(tv: tv, announcesPairing: false)],
             healthFailures: [.unavailable, .unavailable]
         )
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(
@@ -1744,17 +1780,20 @@ struct RemoteSessionControllerTests {
         )
 
         await session.connect(to: tv.address.rawValue)
-        await resume(clock: clock, duration: .seconds(5))
-        await waitUntil { await driver.healthCheckCallCount == 1 }
-        await waitUntil { await clock.pendingSleeps.contains(.seconds(1)) }
+        try await resume(clock: clock, duration: .seconds(5))
+        try await driver.changes.wait { await driver.healthCheckCallCount == 1 }
+        try await clock.changes.wait { await clock.pendingSleeps.contains(.seconds(1)) }
 
         try await session.send(.select)
-        await waitUntil {
+        try await clock.changes.wait {
             let sleeps = await clock.pendingSleeps
             return sleeps.contains(.seconds(5)) && !sleeps.contains(.seconds(1))
         }
-        await resume(clock: clock, duration: .seconds(5))
-        await waitUntil { await driver.healthCheckCallCount == 2 }
+        try await resume(clock: clock, duration: .seconds(5))
+        try await driver.changes.wait { await driver.healthCheckCallCount == 2 }
+        // The command reset suspicion, so the second failure registers a fresh one-second retry
+        // instead of starting connection recovery.
+        try await clock.changes.wait { await clock.pendingSleeps.contains(.seconds(1)) }
 
         #expect(await session.state == .connected(tv))
         #expect(await driver.sentCommands == [.select])
@@ -1777,7 +1816,7 @@ struct RemoteSessionControllerTests {
             ],
             healthFailures: [.notConnected]
         )
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(
@@ -1788,13 +1827,13 @@ struct RemoteSessionControllerTests {
         )
 
         await session.connect(to: tv.address.rawValue)
-        await resume(clock: clock, duration: .seconds(5))
-        await waitUntil { await session.state == .reconnecting(attempt: 1) }
-        await waitUntil { await driver.activeSessionDisconnectCallCount == 1 }
+        try await resume(clock: clock, duration: .seconds(5))
+        try await waitForState(session, .reconnecting(attempt: 1))
+        try await driver.changes.wait { await driver.activeSessionDisconnectCallCount == 1 }
 
         #expect(await driver.healthCheckCallCount == 1)
         #expect(await driver.activeSessionDisconnectCallCount == 1)
-        await waitUntil { await clock.pendingSleeps.contains(.seconds(2)) }
+        try await clock.changes.wait { await clock.pendingSleeps.contains(.seconds(2)) }
         await session.disconnect()
     }
 
@@ -1822,7 +1861,7 @@ struct RemoteSessionControllerTests {
         )
         let clock = ManualRemoteSessionClock()
         let driver = SuspendedHealthRemoteSessionDriver(televisions: [tv])
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(
@@ -1833,16 +1872,16 @@ struct RemoteSessionControllerTests {
             )
         )
         await session.connect(to: tv.address.rawValue)
-        await resume(clock: clock, duration: .seconds(5))
+        try await resume(clock: clock, duration: .seconds(5))
         var starts = driver.healthCheckStarts.makeAsyncIterator()
-        _ = await starts.next()
+        try #require(await starts.next() != nil)
 
         try await session.send(.select)
 
         #expect(await driver.cancelledHealthCheckCount == 1)
         #expect(await driver.sentCommands == [.select])
         #expect(await session.state == .connected(tv))
-        await waitUntil { await clock.pendingSleeps.contains(.seconds(5)) }
+        try await clock.changes.wait { await clock.pendingSleeps.contains(.seconds(5)) }
         #expect(!(await clock.pendingSleeps.contains(.seconds(2))))
         await session.disconnect()
     }
@@ -1862,7 +1901,7 @@ struct RemoteSessionControllerTests {
         )
         let clock = ManualRemoteSessionClock()
         let driver = SuspendedHealthRemoteSessionDriver(televisions: [firstTV, secondTV])
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(
@@ -1873,9 +1912,9 @@ struct RemoteSessionControllerTests {
             )
         )
         await session.connect(to: firstTV.address.rawValue)
-        await resume(clock: clock, duration: .seconds(5))
+        try await resume(clock: clock, duration: .seconds(5))
         var starts = driver.healthCheckStarts.makeAsyncIterator()
-        _ = await starts.next()
+        try #require(await starts.next() != nil)
 
         switch action {
         case .background:
@@ -1889,7 +1928,7 @@ struct RemoteSessionControllerTests {
             #expect(await session.state == .connected(secondTV))
         }
 
-        await waitUntil { await driver.cancelledHealthCheckCount == 1 }
+        try await driver.changes.wait { await driver.cancelledHealthCheckCount == 1 }
         #expect(!(await clock.pendingSleeps.contains(.seconds(2))))
         if action == .replaceSession {
             await session.disconnect()
@@ -1913,7 +1952,7 @@ struct RemoteSessionControllerTests {
             ],
             healthFailures: [.unavailable, .unavailable]
         )
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(
@@ -1925,23 +1964,23 @@ struct RemoteSessionControllerTests {
         )
 
         await session.connect(to: tv.address.rawValue)
-        await resume(clock: clock, duration: .seconds(5))
-        await waitUntil { await driver.healthCheckCallCount == 1 }
-        await resume(clock: clock, duration: .seconds(1))
-        await waitUntil { await session.state == .reconnecting(attempt: 1) }
+        try await resume(clock: clock, duration: .seconds(5))
+        try await driver.changes.wait { await driver.healthCheckCallCount == 1 }
+        try await resume(clock: clock, duration: .seconds(1))
+        try await waitForState(session, .reconnecting(attempt: 1))
 
-        await resume(clock: clock, duration: .seconds(2))
-        await waitUntil { await driver.connectCallCount == 2 }
-        await waitUntil { await session.state == .reconnecting(attempt: 2) }
+        try await resume(clock: clock, duration: .seconds(2))
+        try await driver.changes.wait { await driver.connectCallCount == 2 }
+        try await waitForState(session, .reconnecting(attempt: 2))
 
-        await resume(clock: clock, duration: .seconds(2))
-        await waitUntil { await driver.connectCallCount == 3 }
-        await waitUntil { await session.state == .reconnecting(attempt: 3) }
+        try await resume(clock: clock, duration: .seconds(2))
+        try await driver.changes.wait { await driver.connectCallCount == 3 }
+        try await waitForState(session, .reconnecting(attempt: 3))
 
-        await resume(clock: clock, duration: .seconds(2))
-        await waitUntil { await driver.connectCallCount == 4 }
+        try await resume(clock: clock, duration: .seconds(2))
+        try await driver.changes.wait { await driver.connectCallCount == 4 }
 
-        await waitUntil { await session.state == .connected(tv) }
+        try await waitForState(session, .connected(tv))
         #expect(await session.state == .connected(tv))
         await session.disconnect()
     }
@@ -1957,7 +1996,7 @@ struct RemoteSessionControllerTests {
                 .success(tv: tv, announcesPairing: false),
             ]
         )
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(reconnectDelays: [.seconds(30)])
@@ -1968,11 +2007,11 @@ struct RemoteSessionControllerTests {
 
         #expect(await session.state == .offline)
         #expect(await driver.connectCallCount == 1)
-        await waitUntil { await clock.pendingSleeps.isEmpty }
+        try await clock.changes.wait { await clock.pendingSleeps.isEmpty }
 
         await session.applicationWillEnterForeground()
 
-        await waitUntil { await session.state == .connected(tv) }
+        try await waitForState(session, .connected(tv))
         #expect(await driver.connectCallCount == 2)
     }
 
@@ -1990,7 +2029,7 @@ struct RemoteSessionControllerTests {
                 count: 11
             )
         )
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver,
             configuration: testConfiguration(reconnectDelays: [.seconds(2)])
         )
@@ -2000,7 +2039,7 @@ struct RemoteSessionControllerTests {
             await session.applicationDidEnterBackground()
             #expect(await session.state == .offline)
             await session.applicationWillEnterForeground()
-            await waitUntil { await session.state == .connected(tv) }
+            try await waitForState(session, .connected(tv))
         }
 
         #expect(await driver.connectCallCount == 11)
@@ -2019,7 +2058,7 @@ struct RemoteSessionControllerTests {
         )
         let clock = ManualRemoteSessionClock()
         let driver = ControlledPairingRemovalDriver(tv: tv)
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(
@@ -2032,18 +2071,18 @@ struct RemoteSessionControllerTests {
         var disconnectStarts = driver.disconnectStarts.makeAsyncIterator()
 
         await session.applicationDidEnterBackground()
-        _ = await disconnectStarts.next()
+        try #require(await disconnectStarts.next() != nil)
 
         #expect(await session.state == .offline)
         #expect(await driver.callLog == ["connect", "disconnect-start"])
 
         await session.applicationWillEnterForeground()
-        await waitUntil { await session.state == .reconnecting(attempt: 1) }
+        try await waitForState(session, .reconnecting(attempt: 1))
 
         #expect(await driver.callLog == ["connect", "disconnect-start"])
         await driver.completeDisconnect()
 
-        await waitUntil { await session.state == .connected(tv) }
+        try await waitForState(session, .connected(tv))
         #expect(
             await driver.callLog == [
                 "connect", "disconnect-start", "disconnect-finish", "connect",
@@ -2061,7 +2100,7 @@ struct RemoteSessionControllerTests {
             model: "TEST_MODEL_A"
         )
         let driver = ControlledPairingRemovalDriver(tv: tv)
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver,
             configuration: testConfiguration(reconnectDelays: [.seconds(30)])
         )
@@ -2070,18 +2109,18 @@ struct RemoteSessionControllerTests {
         var disconnectStarts = driver.disconnectStarts.makeAsyncIterator()
 
         await session.applicationDidEnterBackground()
-        _ = await disconnectStarts.next()
+        try #require(await disconnectStarts.next() != nil)
 
         await session.applicationWillEnterForeground()
-        await waitUntil { await session.state == .reconnecting(attempt: 1) }
+        try await waitForState(session, .reconnecting(attempt: 1))
 
         await session.applicationDidEnterBackground()
         #expect(await session.state == .offline)
         let disconnectInvocations = await driver.disconnectInvocationCount
 
         await driver.completeDisconnect()
-        await waitUntil { await driver.disconnectInvocationCount == disconnectInvocations + 1 }
-        await waitUntil { await driver.callLog.last == "disconnect-finish" }
+        try await driver.changes.wait { await driver.disconnectInvocationCount == disconnectInvocations + 1 }
+        try await driver.changes.wait { await driver.callLog.last == "disconnect-finish" }
 
         #expect(await session.state == .offline)
         #expect(await driver.callLog == ["connect", "disconnect-start", "disconnect-finish"])
@@ -2096,7 +2135,7 @@ struct RemoteSessionControllerTests {
         let original = try documentationTV(address: "192.0.2.49", reportedDeviceID: "synthetic-lifecycle-tv")
         let stale = try documentationTV(address: "192.0.2.50", reportedDeviceID: original.reportedDeviceID)
         let driver = LifecycleHandshakeFixture(current: original, stale: stale)
-        let controller = RemoteSessionController(
+        let controller = makeTestSession(
             driver: driver, configuration: testConfiguration(reconnectDelays: []))
         let store = RemoteSessionStore(controller: controller)
         await store.connect(to: original.connectionTarget)
@@ -2110,29 +2149,27 @@ struct RemoteSessionControllerTests {
             }
             return states
         }
+        trackTestTask(observed)
         let events = ScenePhaseEvents()
         let consumer = Task { await events.consume(session: store, onBackground: {}) }
+        trackTestTask(consumer)
         defer { consumer.cancel() }
         events.continuation.yield(.background)
-        await waitUntil { await controller.state == .offline }
+        try await waitForState(controller, .offline)
         events.continuation.yield(.active)
-        await waitUntil { await driver.isParked }
+        try await driver.changes.wait { await driver.isParked }
 
         events.continuation.yield(.background)
-        await waitUntil {
-            guard await driver.cancelledParkedHandshake else { return false }
-            return await controller.state == .offline
-        }
+        try await driver.changes.wait { await driver.cancelledParkedHandshake }
+        try await waitForState(controller, .offline)
         #expect(await driver.isParked)
         events.continuation.yield(.active)
-        await waitUntil {
-            guard await driver.connectionCount == 3 else { return false }
-            return await controller.state == .connected(original)
-        }
+        try await driver.changes.wait { await driver.connectionCount == 3 }
+        try await waitForState(controller, .connected(original))
 
         await driver.finishParkedHandshake()
-        await waitUntil { await driver.didFinishParkedHandshake }
-        await waitUntil { @MainActor in store.connectedTV == original }
+        try await driver.changes.wait { await driver.didFinishParkedHandshake }
+        try await waitForObservedState { store.connectedTV == original }
         #expect(await controller.state == .connected(original))
         await controller.disconnect()
         let states = await observed.value
@@ -2155,7 +2192,7 @@ struct RemoteSessionControllerTests {
                 .success(tv: tv, announcesPairing: false),
             ]
         )
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(reconnectDelays: [.seconds(30)])
@@ -2163,27 +2200,28 @@ struct RemoteSessionControllerTests {
 
         await session.networkReachabilityChanged(isReachable: true)
         await session.connect(to: tv.address.rawValue)
-        await waitUntil { await clock.pendingSleeps.contains(.seconds(30)) }
+        try await clock.changes.wait { await clock.pendingSleeps.contains(.seconds(30)) }
 
         await session.networkReachabilityChanged(isReachable: false)
         await session.networkReachabilityChanged(isReachable: true)
 
         #expect(await session.state == .connected(tv))
         #expect(await driver.connectCallCount == 2)
-        await waitUntil { await clock.pendingSleeps.isEmpty }
+        try await clock.changes.wait { await clock.pendingSleeps.isEmpty }
     }
 
     @Test("Wi-Fi path hints do not restart an active handshake or pairing", arguments: [false, true])
     func pathHintsPreserveConnectionAttempt(_ pairing: Bool) async throws {
         let driver = SuspendedRemoteSessionDriver(announcesPairing: pairing)
-        let controller = RemoteSessionController(driver: driver)
+        let controller = makeTestSession(driver: driver)
         var starts = driver.connectionStarts.makeAsyncIterator()
         let target = TVConnectionTarget(
             brand: .samsung, reportedDeviceID: "synthetic-path-hint-tv",
             address: try PrivateIPv4Address(documentationAddressForTesting: "192.0.2.40"),
             controlPort: 8002)
         let attempt = Task { await controller.connect(to: target) }
-        _ = await starts.next()
+        trackTestTask(attempt)
+        try #require(await starts.next() != nil)
         await controller.networkReachabilityChanged(isReachable: false)
         await controller.networkReachabilityChanged(isReachable: true)
         #expect(await driver.connectionStartCount == 1)
@@ -2198,7 +2236,7 @@ struct RemoteSessionControllerTests {
     func handshakeFailureRespectsLatestPath(_ restored: Bool) async throws {
         let driver = SuspendedRemoteSessionDriver()
         let clock = ManualRemoteSessionClock()
-        let controller = RemoteSessionController(
+        let controller = makeTestSession(
             driver: driver, clock: clock,
             configuration: testConfiguration(reconnectDelays: [.seconds(30)]))
         let target = TVConnectionTarget(
@@ -2207,15 +2245,16 @@ struct RemoteSessionControllerTests {
             controlPort: 8002)
         var starts = driver.connectionStarts.makeAsyncIterator()
         let attempt = Task { await controller.connect(to: target) }
-        _ = await starts.next()
+        trackTestTask(attempt)
+        try #require(await starts.next() != nil)
         await controller.networkReachabilityChanged(isReachable: false)
         if restored { await controller.networkReachabilityChanged(isReachable: true) }
         await driver.failPendingConnection()
         await attempt.value
         #expect(await controller.state == (restored ? .reconnecting(attempt: 1) : .offline))
         if restored {
-            await resume(clock: clock, duration: .seconds(30))
-            await waitUntil { await driver.connectionStartCount == 2 }
+            try await resume(clock: clock, duration: .seconds(30))
+            try await driver.changes.wait { await driver.connectionStartCount == 2 }
         } else {
             #expect(await driver.connectionStartCount == 1)
         }
@@ -2230,7 +2269,7 @@ struct RemoteSessionControllerTests {
         let driver = MockRemoteSessionDriver(
             outcomes: [.success(tv: tv, announcesPairing: false)]
         )
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(reconnectDelays: [.seconds(30)])
@@ -2240,7 +2279,7 @@ struct RemoteSessionControllerTests {
         await session.connect(to: tv.address.rawValue)
         await session.networkReachabilityChanged(isReachable: false)
         #expect(await session.state == .connected(tv))
-        await waitUntil { await clock.pendingSleeps.contains(.seconds(1)) }
+        try await clock.changes.wait { await clock.pendingSleeps.contains(.seconds(1)) }
 
         await session.networkReachabilityChanged(isReachable: true)
 
@@ -2259,7 +2298,7 @@ struct RemoteSessionControllerTests {
         let driver = MockRemoteSessionDriver(
             outcomes: [.success(tv: tv, announcesPairing: false)]
         )
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(reconnectDelays: [.seconds(30)])
@@ -2268,9 +2307,9 @@ struct RemoteSessionControllerTests {
         await session.networkReachabilityChanged(isReachable: true)
         await session.connect(to: tv.address.rawValue)
         await session.networkReachabilityChanged(isReachable: false)
-        await resume(clock: clock, duration: .seconds(1))
-        await waitUntil { await session.state == .offline }
-        await waitUntil { await driver.activeSessionDisconnectCallCount == 1 }
+        try await resume(clock: clock, duration: .seconds(1))
+        try await waitForState(session, .offline)
+        try await driver.changes.wait { await driver.activeSessionDisconnectCallCount == 1 }
 
         #expect(await driver.activeSessionDisconnectCallCount == 1)
         #expect(await driver.connectCallCount == 1)
@@ -2285,17 +2324,19 @@ struct RemoteSessionControllerTests {
             suspendedAddress: firstAddress,
             successfulTV: secondTV
         )
-        let session = RemoteSessionController(driver: driver)
+        let session = makeTestSession(driver: driver)
 
         let firstConnection = Task {
             await session.connect(to: firstAddress.rawValue)
         }
+        trackTestTask(firstConnection)
         var starts = driver.connectionStarts.makeAsyncIterator()
-        _ = await starts.next()
+        try #require(await starts.next() != nil)
 
         let secondConnection = Task {
             await session.connect(to: secondTV.address.rawValue)
         }
+        trackTestTask(secondConnection)
         await firstConnection.value
         await secondConnection.value
 
@@ -2316,7 +2357,7 @@ struct RemoteSessionControllerTests {
                 .success(tv: secondTV, announcesPairing: false),
             ]
         )
-        let session = RemoteSessionController(driver: driver)
+        let session = makeTestSession(driver: driver)
 
         await session.connect(to: firstTV.address.rawValue)
         await session.connect(to: secondTV.address.rawValue)
@@ -2328,10 +2369,10 @@ struct RemoteSessionControllerTests {
     }
 
     @Test("Connection timeout cancels the driver and reports the timed out operation")
-    func connectionTimeoutIsEnforced() async {
+    func connectionTimeoutIsEnforced() async throws {
         let clock = ManualRemoteSessionClock()
         let driver = SuspendedRemoteSessionDriver()
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(
@@ -2343,9 +2384,10 @@ struct RemoteSessionControllerTests {
         let connection = Task {
             await session.connect(to: "192.168.10.20")
         }
+        trackTestTask(connection)
         var starts = driver.connectionStarts.makeAsyncIterator()
-        _ = await starts.next()
-        await resume(clock: clock, duration: .seconds(5))
+        try #require(await starts.next() != nil)
+        try await resume(clock: clock, duration: .seconds(5))
         await connection.value
 
         #expect(await session.state == .failed(.timedOut(.connect)))
@@ -2353,10 +2395,10 @@ struct RemoteSessionControllerTests {
     }
 
     @Test("The longer pairing deadline starts only after the TV requests approval")
-    func pairingExtendsConnectionDeadline() async {
+    func pairingExtendsConnectionDeadline() async throws {
         let clock = ManualRemoteSessionClock()
         let driver = SuspendedRemoteSessionDriver(announcesPairing: true)
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(
@@ -2369,17 +2411,16 @@ struct RemoteSessionControllerTests {
         let connection = Task {
             await session.connect(to: "192.168.10.20")
         }
+        trackTestTask(connection)
         var starts = driver.connectionStarts.makeAsyncIterator()
-        _ = await starts.next()
-        await waitUntil {
-            let state = await session.state
+        try #require(await starts.next() != nil)
+        try await waitForState(session, .pairing)
+        try await clock.changes.wait {
             let pendingSleeps = await clock.pendingSleeps
-            return state == .pairing
-                && pendingSleeps.contains(.seconds(20))
-                && !pendingSleeps.contains(.seconds(5))
+            return pendingSleeps.contains(.seconds(20)) && !pendingSleeps.contains(.seconds(5))
         }
 
-        await resume(clock: clock, duration: .seconds(20))
+        try await resume(clock: clock, duration: .seconds(20))
         await connection.value
 
         #expect(await session.state == .failed(.timedOut(.connect)))
@@ -2387,14 +2428,15 @@ struct RemoteSessionControllerTests {
     }
 
     @Test("Cancelling the caller cancels the in-flight connection")
-    func callerCancellationStopsConnection() async {
+    func callerCancellationStopsConnection() async throws {
         let driver = SuspendedRemoteSessionDriver()
-        let session = RemoteSessionController(driver: driver)
+        let session = makeTestSession(driver: driver)
         let connection = Task {
             await session.connect(to: "192.168.10.20")
         }
+        trackTestTask(connection)
         var starts = driver.connectionStarts.makeAsyncIterator()
-        _ = await starts.next()
+        try #require(await starts.next() != nil)
 
         connection.cancel()
         await connection.value
@@ -2404,14 +2446,15 @@ struct RemoteSessionControllerTests {
     }
 
     @Test("Dismissing setup cancels its connection before disconnecting the session")
-    func setupDismissalCannotRestoreASuspendedConnection() async {
+    func setupDismissalCannotRestoreASuspendedConnection() async throws {
         let driver = SuspendedRemoteSessionDriver()
-        let session = RemoteSessionController(driver: driver)
+        let session = makeTestSession(driver: driver)
         let connection = Task {
             await session.connect(to: "192.168.10.20")
         }
+        trackTestTask(connection)
         var starts = driver.connectionStarts.makeAsyncIterator()
-        _ = await starts.next()
+        try #require(await starts.next() != nil)
 
         connection.cancel()
         await session.disconnect()
@@ -2422,17 +2465,19 @@ struct RemoteSessionControllerTests {
     }
 
     @Test("Replacing then dismissing setup cannot leave the newer connection running")
-    func replacementTaskCleanupRemainsOwnershipSpecific() async {
+    func replacementTaskCleanupRemainsOwnershipSpecific() async throws {
         let driver = SuspendedRemoteSessionDriver()
-        let session = RemoteSessionController(driver: driver)
+        let session = makeTestSession(driver: driver)
         var starts = driver.connectionStarts.makeAsyncIterator()
 
         let first = Task { await session.connect(to: "192.168.10.20") }
-        _ = await starts.next()
+        trackTestTask(first)
+        try #require(await starts.next() != nil)
         first.cancel()
 
         let second = Task { await session.connect(to: "192.168.10.21") }
-        _ = await starts.next()
+        trackTestTask(second)
+        try #require(await starts.next() != nil)
         await first.value
         second.cancel()
         await session.disconnect()
@@ -2448,7 +2493,7 @@ struct RemoteSessionControllerTests {
             address: "192.168.10.20", reportedDeviceID: "synthetic-tv-a", model: "TEST_MODEL_A")
         let clock = ManualRemoteSessionClock()
         let driver = SuspendedCommandRemoteSessionDriver(tv: tv)
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(
@@ -2461,14 +2506,16 @@ struct RemoteSessionControllerTests {
         let command = Task {
             try await session.send(.select)
         }
+        trackTestTask(command)
         var starts = driver.commandStarts.makeAsyncIterator()
-        _ = await starts.next()
-        await resume(clock: clock, duration: .seconds(3))
+        try #require(await starts.next() != nil)
+        try await resume(clock: clock, duration: .seconds(3))
 
         await #expect(throws: RemoteSessionControllerError.timedOut(.send)) {
             try await command.value
         }
         #expect(await session.state == .failed(.timedOut(.send)))
+        try await driver.changes.wait { await driver.cancelledCommandCount == 1 }
         #expect(await driver.cancelledCommandCount == 1)
     }
 
@@ -2477,13 +2524,14 @@ struct RemoteSessionControllerTests {
         let tv = try testTV(
             address: "192.168.10.20", reportedDeviceID: "synthetic-tv-a", model: "TEST_MODEL_A")
         let driver = SuspendedCommandRemoteSessionDriver(tv: tv)
-        let session = RemoteSessionController(driver: driver)
+        let session = makeTestSession(driver: driver)
         await session.connect(to: tv.address.rawValue)
         let command = Task {
             try await session.send(.select)
         }
+        trackTestTask(command)
         var starts = driver.commandStarts.makeAsyncIterator()
-        _ = await starts.next()
+        try #require(await starts.next() != nil)
 
         command.cancel()
 
@@ -2491,6 +2539,7 @@ struct RemoteSessionControllerTests {
             try await command.value
         }
         #expect(await session.state == .connected(tv))
+        try await driver.changes.wait { await driver.cancelledCommandCount == 1 }
         #expect(await driver.cancelledCommandCount == 1)
     }
 
@@ -2499,17 +2548,19 @@ struct RemoteSessionControllerTests {
         let tv = try testTV(
             address: "192.168.10.20", reportedDeviceID: "synthetic-tv-a", model: "TEST_MODEL_A")
         let driver = SuspendedCommandRemoteSessionDriver(tv: tv)
-        let session = RemoteSessionController(driver: driver)
+        let session = makeTestSession(driver: driver)
         await session.connect(to: tv.address.rawValue)
         var starts = driver.commandStarts.makeAsyncIterator()
 
         let first = Task { try await session.send(.up) }
-        _ = await starts.next()
+        trackTestTask(first)
+        try #require(await starts.next() != nil)
         let second = Task { try await session.send(.down) }
+        trackTestTask(second)
 
         await driver.completeCommand()
         try await first.value
-        _ = await starts.next()
+        try #require(await starts.next() != nil)
         #expect(await driver.receivedCommands == [.up, .down])
         await driver.completeCommand()
         try await second.value
@@ -2522,14 +2573,14 @@ struct RemoteSessionControllerTests {
         let tv = try documentationTV(address: "192.0.2.81", reportedDeviceID: "synthetic-hold-tv")
         let driver = SuspendedCommandRemoteSessionDriver(tv: tv)
         let now = ManualInputTime()
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver, initialState: .connected(tv), commandNow: { now.read() })
         let scope = try #require(session.writeScope)
         let hold = RemoteInputLifetime()
         var starts = driver.commandStarts.makeAsyncIterator()
 
         #expect(session.submitInput(.down, scope: scope))
-        _ = await starts.next()
+        try #require(await starts.next() != nil)
         let admittedTicks = (0..<25).filter { _ in session.submitInput(.down, scope: scope, lifetime: hold) }
         #expect(admittedTicks.count == 1)
 
@@ -2541,7 +2592,7 @@ struct RemoteSessionControllerTests {
         }
         #expect(session.submitInput(.select, scope: scope))
         await driver.completeCommand()
-        _ = await starts.next()
+        try #require(await starts.next() != nil)
         #expect(await driver.receivedCommands == [.down, .select])
         await driver.completeCommand()
         await session.disconnect()
@@ -2552,14 +2603,14 @@ struct RemoteSessionControllerTests {
         let tv = try documentationTV(address: "192.0.2.81", reportedDeviceID: "synthetic-swipe-tv")
         let driver = SuspendedCommandRemoteSessionDriver(tv: tv)
         let now = ManualInputTime()
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver, initialState: .connected(tv), commandNow: { now.read() })
         let scope = try #require(session.writeScope)
         let swipe = RemoteInputLifetime(coalescesRepeats: false)
         var starts = driver.commandStarts.makeAsyncIterator()
 
         #expect(session.submitInput(.right, scope: scope, lifetime: swipe))
-        _ = await starts.next()
+        try #require(await starts.next() != nil)
         #expect(session.submitInput(.down, scope: scope, lifetime: swipe))
         #expect(session.submitInput(.left, scope: scope, lifetime: swipe))
         #expect(session.waitingWriteCount == 2)
@@ -2568,7 +2619,7 @@ struct RemoteSessionControllerTests {
         #expect(session.submitInput(.select, scope: scope))
         #expect(await driver.receivedCommands == [.right])
         await driver.completeCommand()
-        _ = await starts.next()
+        try #require(await starts.next() != nil)
         #expect(await driver.receivedCommands == [.right, .select])
         #expect(await driver.cancelledCommandCount == 0)
         await driver.completeCommand()
@@ -2579,18 +2630,20 @@ struct RemoteSessionControllerTests {
     func inputOrderSurvivesUnevenPreflight() async throws {
         let tv = try documentationTV(address: "192.0.2.82", reportedDeviceID: "synthetic-order-tv")
         let driver = OrderedCommandFixture()
-        let session = RemoteSessionController(driver: driver, initialState: .connected(tv))
+        let now = ManualInputTime()
+        let session = makeTestSession(
+            driver: driver, initialState: .connected(tv), commandNow: { now.read() })
         let scope = try #require(session.writeScope)
 
         #expect(session.submitInput(.up, scope: scope))
-        await waitUntil { await driver.hasParkedPreflight }
+        try await driver.changes.wait { await driver.hasParkedPreflight }
         #expect(session.submitInput(.select, scope: scope))
         #expect(session.waitingWriteCount == 1)
         #expect(await driver.preflightCount == 1)
         #expect(await driver.commands.isEmpty)
         await driver.releasePreflight()
 
-        await waitUntil { await driver.commands.count == 2 }
+        try await driver.changes.wait { await driver.commands.count == 2 }
         #expect(await driver.commands == [.up, .select])
         #expect(await session.state == .connected(tv))
         await session.disconnect()
@@ -2601,7 +2654,7 @@ struct RemoteSessionControllerTests {
         let tv = try documentationTV(address: "192.0.2.83", reportedDeviceID: "synthetic-expiry-tv")
         let driver = SuspendedCommandRemoteSessionDriver(tv: tv)
         let now = ManualInputTime()
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver, initialState: .connected(tv), commandNow: { now.read() })
         let scope = try #require(session.writeScope)
         var starts = driver.commandStarts.makeAsyncIterator()
@@ -2609,7 +2662,7 @@ struct RemoteSessionControllerTests {
         var results = outcomes.makeAsyncIterator()
 
         #expect(session.submitInput(.up, scope: scope))
-        _ = await starts.next()
+        try #require(await starts.next() != nil)
         #expect(
             session.submitInput(.down, scope: scope) { result in
                 if case .failure(let error) = result {
@@ -2622,8 +2675,10 @@ struct RemoteSessionControllerTests {
         #expect(session.submitInput(.select, scope: scope))
         await driver.completeCommand()
 
-        #expect(await results.next() == true)
-        _ = await starts.next()
+        let wasCancelled = await results.next()
+        try #require(wasCancelled != nil)
+        #expect(wasCancelled == true)
+        try #require(await starts.next() != nil)
         #expect(await driver.receivedCommands == [.up, .select])
         #expect(await session.state == .connected(tv))
         await driver.completeCommand()
@@ -2639,6 +2694,11 @@ struct RemoteSessionControllerTests {
         let begin = RemoteSessionTimeoutRace<Void>()
         let arm = RemoteSessionTimeoutRace<Void>()
         let finish = RemoteSessionTimeoutRace<Void>()
+        DeterministicTestResources.onCancel {
+            begin.resolve(.failure(CancellationError()))
+            arm.resolve(.failure(CancellationError()))
+            finish.resolve(.failure(CancellationError()))
+        }
         let (began, didBegin) = AsyncStream<Void>.makeStream()
         let (expired, didExpire) = AsyncStream<Bool>.makeStream()
         let work = Task {
@@ -2658,19 +2718,22 @@ struct RemoteSessionControllerTests {
                 try await withCheckedThrowingContinuation { finish.install($0) }
             }
         }
+        trackTestTask(work)
 
         if writeBeginsFirst {
             begin.resolve(.success(()))
             var iterator = began.makeAsyncIterator()
-            _ = await iterator.next()
+            try #require(await iterator.next() != nil)
         }
-        await resume(clock: clock, duration: .milliseconds(250))
+        try await resume(clock: clock, duration: .milliseconds(250))
         var expiries = expired.makeAsyncIterator()
-        #expect(await expiries.next() == !writeBeginsFirst)
+        let didDrop = await expiries.next()
+        try #require(didDrop != nil)
+        #expect(didDrop == !writeBeginsFirst)
 
         if writeBeginsFirst {
             arm.resolve(.success(()))
-            await waitUntil { await clock.pendingSleeps.contains(.seconds(2)) }
+            try await clock.changes.wait { await clock.pendingSleeps.contains(.seconds(2)) }
             finish.resolve(.success(()))
             // The stale timer already ran in the gap between beginning and arming.
             // It must leave the operation free to finish successfully.
@@ -2690,14 +2753,14 @@ struct RemoteSessionControllerTests {
         let clock = ManualRemoteSessionClock()
         let now = ManualInputTime()
         let driver = OrderedCommandFixture(parkedPreflights: [1, 2])
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver, clock: clock, initialState: .connected(tv), commandNow: { now.read() })
         let scope = try #require(session.writeScope)
         let hold = RemoteInputLifetime()
         let (outcomes, completion) = AsyncStream<Bool>.makeStream()
 
         #expect(session.submitInput(.up, scope: scope))
-        await waitUntil { await driver.hasParkedPreflight }
+        try await driver.changes.wait { await driver.hasParkedPreflight }
         #expect(
             session.submitInput(.down, scope: scope, lifetime: hold) {
                 if case .failure(let error) = $0 {
@@ -2708,16 +2771,20 @@ struct RemoteSessionControllerTests {
             })
         now.advance(by: .milliseconds(175))
         await driver.releasePreflight()
-        await waitUntil { await driver.preflightCount == 2 }
-        await resume(clock: clock, duration: .milliseconds(75))
+        try await driver.changes.wait {
+            await driver.isPreflightParked(number: 2)
+        }
+        try await resume(clock: clock, duration: .milliseconds(75))
         var results = outcomes.makeAsyncIterator()
-        #expect(await results.next() == true)
+        let wasCancelled = await results.next()
+        try #require(wasCancelled != nil)
+        #expect(wasCancelled == true)
         #expect(await session.state == .connected(tv))
         #expect(await driver.disconnectCount == 0)
 
         await driver.releasePreflight()
         #expect(session.submitInput(.select, scope: scope))
-        await waitUntil { await driver.commands.count == 2 }
+        try await driver.changes.wait { await driver.commands.count == 2 }
         #expect(await driver.commands == [.up, .select])
         await session.disconnect()
     }
@@ -2735,13 +2802,14 @@ struct RemoteSessionControllerTests {
             address: "192.0.2.88", reportedDeviceID: "synthetic-replacement-tv")
         let driver = SuspendedCommandRemoteSessionDriver(tv: original, replacement: replacement)
         let now = ManualInputTime()
-        let session = RemoteSessionController(driver: driver, commandNow: { now.read() })
+        let session = makeTestSession(driver: driver, commandNow: { now.read() })
         await session.connect(to: original.connectionTarget)
         let staleScope = try #require(session.writeScope)
         var starts = driver.commandStarts.makeAsyncIterator()
         let cancelled = RemoteSessionTimeoutRace<Void>()
+        DeterministicTestResources.onCancel { cancelled.resolve(.failure(CancellationError())) }
         #expect(session.submitInput(.up, scope: staleScope))
-        _ = await starts.next()
+        try #require(await starts.next() != nil)
         #expect(session.submitInput(.down, scope: staleScope) { cancelled.resolve($0) })
         #expect(session.waitingWriteCount == 1)
 
@@ -2751,7 +2819,7 @@ struct RemoteSessionControllerTests {
             #expect(session.writeScope == nil)
             #expect(!session.submitInput(.left, scope: staleScope))
             await session.applicationWillEnterForeground()
-            await waitUntil { session.writeScope != nil }
+            try await waitForWriteScope(session)
         case .disconnect:
             await session.disconnect()
             #expect(session.writeScope == nil)
@@ -2771,7 +2839,7 @@ struct RemoteSessionControllerTests {
         #expect(freshScope.deviceKey == (change == .switchTV ? replacement : original).stableDeviceKey)
         #expect(!session.submitInput(.left, scope: staleScope))
         #expect(session.submitInput(.select, scope: freshScope))
-        _ = await starts.next()
+        try #require(await starts.next() != nil)
         #expect(await driver.receivedCommands == [.up, .select])
         await driver.completeCommand()
         await session.disconnect()
@@ -2782,9 +2850,11 @@ struct RemoteSessionControllerTests {
         arguments: [false, true])
     func parkedCatalogDoesNotBlockNavigation(launch: Bool) async throws {
         let tv = try documentationTV(address: "192.0.2.84", reportedDeviceID: "synthetic-catalog-tv")
-        let driver = OrderedCommandFixture(parkedPreflights: [])
         let clock = ManualRemoteSessionClock()
-        let session = RemoteSessionController(driver: driver, clock: clock, initialState: .connected(tv))
+        let now = ManualInputTime()
+        let driver = OrderedCommandFixture(parkedPreflights: [], clock: clock)
+        let session = makeTestSession(
+            driver: driver, clock: clock, initialState: .connected(tv), commandNow: { now.read() })
         let scope = try #require(session.writeScope)
         let app = try TVAppShortcut(
             name: "Synthetic", target: .samsung(appID: "synthetic-app", deepLink: false))
@@ -2792,11 +2862,12 @@ struct RemoteSessionControllerTests {
             try await session.convenience(
                 launch ? .launch(app) : .apps, expectedDeviceKey: tv.stableDeviceKey)
         }
-        await waitUntil { await driver.catalogFrameSent }
+        trackTestTask(request)
+        try await driver.changes.wait { await driver.catalogFrameSent }
 
         #expect(session.submitInput(.up, scope: scope))
         #expect(session.submitInput(.select, scope: scope))
-        await waitUntil { await driver.commands.count == 2 }
+        try await driver.changes.wait { await driver.commands.count == 2 }
         #expect(await driver.commands == [.up, .select])
         #expect(await session.state == .connected(tv))
         #expect(await driver.disconnectCount == 0)
@@ -2824,9 +2895,10 @@ struct RemoteSessionControllerTests {
         let tv = try documentationTV(address: "192.0.2.89", reportedDeviceID: "synthetic-samsung-write")
         let app = try TVAppShortcut(
             name: "Synthetic", target: .samsung(appID: "synthetic-app", deepLink: false))
-        let driver = SamsungSocketSessionFixture(tv: tv, parkedFrame: kind.rawValue, availableApp: app)
         let clock = ManualRemoteSessionClock()
-        let session = RemoteSessionController(
+        let driver = SamsungSocketSessionFixture(
+            tv: tv, parkedFrame: kind.rawValue, clock: clock, availableApp: app)
+        let session = makeTestSession(
             driver: driver, clock: clock,
             configuration: testConfiguration(reconnectDelays: [.milliseconds(400)]))
         await session.connect(to: tv.connectionTarget)
@@ -2841,16 +2913,17 @@ struct RemoteSessionControllerTests {
                     RemoteTextInput("Synthetic text"), expectedDeviceKey: tv.stableDeviceKey)
             }
         }
-        await waitUntil { await driver.socket.hasParkedWrite }
-        await waitUntil { await clock.pendingSleeps.contains(.seconds(2)) }
+        trackTestTask(request)
+        try await driver.socket.changes.wait { await driver.socket.hasParkedWrite }
+        try await clock.changes.wait { await clock.pendingSleeps.contains(.seconds(2)) }
         request.cancel()
 
         if stalls {
-            await resume(clock: clock, duration: .seconds(2))
-            await waitUntil { await session.state == .reconnecting(attempt: 1) }
+            try await resume(clock: clock, duration: .seconds(2))
+            try await waitForState(session, .reconnecting(attempt: 1))
             #expect(!session.submitInput(.left, scope: originalScope))
-            await resume(clock: clock, duration: .milliseconds(400))
-            await waitUntil { session.writeScope != nil }
+            try await resume(clock: clock, duration: .milliseconds(400))
+            try await waitForWriteScope(session)
             #expect(session.writeScope?.connectionID != originalScope.connectionID)
             // The abandoned callback remains parked. It cannot hold either serializer.
             #expect(await driver.socket.hasParkedWrite)
@@ -2858,7 +2931,7 @@ struct RemoteSessionControllerTests {
         } else {
             #expect(await session.state == .connected(tv))
             #expect(session.submitInput(.select, scope: originalScope))
-            await waitUntil { session.waitingWriteCount == 1 }
+            try #require(session.waitingWriteCount == 1)
             #expect(await driver.socket.frames == [kind.rawValue])
             await driver.socket.finishWrite()
             #expect(session.writeScope == originalScope)
@@ -2868,7 +2941,7 @@ struct RemoteSessionControllerTests {
             kind == .text && !stalls
             ? [kind.rawValue, "SendInputEnd", "KEY_ENTER"] : [kind.rawValue, "KEY_ENTER"]
         if stalls { try await session.send(.select, expectedDeviceKey: tv.stableDeviceKey) }
-        await waitUntil { await driver.socket.frames == expectedFrames }
+        try await driver.socket.changes.wait { await driver.socket.frames == expectedFrames }
         #expect(await session.state == .connected(tv))
         await driver.socket.finishWrite()
         if stalls, kind != .launch {
@@ -2884,22 +2957,28 @@ struct RemoteSessionControllerTests {
         let tv = try documentationTV(address: "192.0.2.89", reportedDeviceID: "synthetic-samsung-expiry")
         let app = try TVAppShortcut(
             name: "Synthetic", target: .samsung(appID: "synthetic-app", deepLink: false))
-        let driver = SamsungSocketSessionFixture(tv: tv, parkedFrame: "KEY_UP", availableApp: app)
+        let clock = ManualRemoteSessionClock()
+        let driver = SamsungSocketSessionFixture(
+            tv: tv, parkedFrame: "KEY_UP", clock: clock, availableApp: app)
         let now = ManualInputTime()
-        let session = RemoteSessionController(driver: driver, commandNow: { now.read() })
+        let writeEnqueued = TestStateSignal()
+        let session = makeTestSession(
+            driver: driver, clock: clock, commandNow: { now.read() },
+            onWriteEnqueued: { writeEnqueued.notify() })
         await session.connect(to: tv.connectionTarget)
         let scope = try #require(session.writeScope)
         #expect(session.submitInput(.up, scope: scope))
-        await waitUntil { await driver.socket.hasParkedWrite }
+        try await driver.socket.changes.wait { await driver.socket.hasParkedWrite }
         let request = Task {
             try await session.convenience(.launch(app), expectedDeviceKey: tv.stableDeviceKey)
         }
-        await waitUntil { session.waitingWriteCount == 1 }
+        trackTestTask(request)
+        try await writeEnqueued.wait { session.waitingWriteCount == 1 }
         now.advance(by: .milliseconds(3_100))
         await driver.socket.finishWrite()
         await #expect(throws: TVConvenienceError.requestExpired) { try await request.value }
         #expect(session.submitInput(.select, scope: scope))
-        await waitUntil { await driver.socket.frames == ["KEY_UP", "KEY_ENTER"] }
+        try await driver.socket.changes.wait { await driver.socket.frames == ["KEY_UP", "KEY_ENTER"] }
         #expect(await session.state == .connected(tv))
         await session.disconnect()
     }
@@ -2911,19 +2990,25 @@ struct RemoteSessionControllerTests {
         let tv = try documentationTV(address: "192.0.2.89", reportedDeviceID: "synthetic-samsung-retry")
         let app = try TVAppShortcut(
             name: "Synthetic", target: .samsung(appID: "synthetic-app", deepLink: false))
-        let driver = SamsungSocketSessionFixture(tv: tv, parkedFrame: "KEY_UP", catalogReply: app)
+        let clock = ManualRemoteSessionClock()
+        let driver = SamsungSocketSessionFixture(
+            tv: tv, parkedFrame: "KEY_UP", clock: clock, catalogReply: app)
         let now = ManualInputTime()
-        let session = RemoteSessionController(driver: driver, commandNow: { now.read() })
+        let writeEnqueued = TestStateSignal()
+        let session = makeTestSession(
+            driver: driver, clock: clock, commandNow: { now.read() },
+            onWriteEnqueued: { writeEnqueued.notify() })
         await session.connect(to: tv.connectionTarget)
         let scope = try #require(session.writeScope)
         #expect(session.submitInput(.up, scope: scope))
-        await waitUntil { await driver.socket.hasParkedWrite }
+        try await driver.socket.changes.wait { await driver.socket.hasParkedWrite }
 
         let request = Task {
             try await session.convenience(
                 launch ? .launch(app) : .apps, expectedDeviceKey: tv.stableDeviceKey)
         }
-        await waitUntil { session.waitingWriteCount == 1 }
+        trackTestTask(request)
+        try await writeEnqueued.wait { session.waitingWriteCount == 1 }
         if cancel {
             request.cancel()
             await #expect(throws: CancellationError.self) { try await request.value }
@@ -2947,15 +3032,18 @@ struct RemoteSessionControllerTests {
     func stalledSamsungCatalogFrame(outcome: CatalogWriteOutcome) async throws {
         let tv = try documentationTV(address: "192.0.2.89", reportedDeviceID: "synthetic-samsung-apps")
         let clock = ManualRemoteSessionClock()
-        let driver = SamsungSocketSessionFixture(tv: tv, parkedFrame: "ed.installedApp.get")
-        let session = RemoteSessionController(
+        let driver = SamsungSocketSessionFixture(tv: tv, parkedFrame: "ed.installedApp.get", clock: clock)
+        let writeEnqueued = TestStateSignal()
+        let session = makeTestSession(
             driver: driver, clock: clock,
-            configuration: testConfiguration(reconnectDelays: [.milliseconds(400)]))
+            configuration: testConfiguration(reconnectDelays: [.milliseconds(400)]),
+            onWriteEnqueued: { writeEnqueued.notify() })
         await session.connect(to: tv.connectionTarget)
         let originalScope = try #require(session.writeScope)
         let request = Task { try await session.convenience(.apps, expectedDeviceKey: tv.stableDeviceKey) }
-        await waitUntil { await driver.socket.hasParkedWrite }
-        await waitUntil { await clock.pendingSleeps.contains(.seconds(2)) }
+        trackTestTask(request)
+        try await driver.socket.changes.wait { await driver.socket.hasParkedWrite }
+        try await clock.changes.wait { await clock.pendingSleeps.contains(.seconds(2)) }
         #expect(!(await clock.pendingSleeps.contains(.seconds(10))))
 
         if outcome != .timeout {
@@ -2969,17 +3057,18 @@ struct RemoteSessionControllerTests {
                 try await session.convenience(.apps, expectedDeviceKey: tv.stableDeviceKey)
             }
             let nextKey = Task { try await session.send(.select) }
-            await waitUntil { session.waitingWriteCount == 1 }
+            trackTestTask(nextKey)
+            try await writeEnqueued.wait { session.waitingWriteCount == 1 }
             await driver.socket.finishWrite()
             try await nextKey.value
             #expect(session.writeScope == originalScope)
         } else {
-            await resume(clock: clock, duration: .seconds(2))
-            await waitUntil { await session.state == .reconnecting(attempt: 1) }
+            try await resume(clock: clock, duration: .seconds(2))
+            try await waitForState(session, .reconnecting(attempt: 1))
             #expect(!session.submitInput(.left, scope: originalScope))
             if case .success = await request.result { Issue.record("Stalled catalog reported a response") }
-            await resume(clock: clock, duration: .milliseconds(400))
-            await waitUntil { session.writeScope != nil }
+            try await resume(clock: clock, duration: .milliseconds(400))
+            try await waitForWriteScope(session)
             let recovered = try #require(session.writeScope)
             #expect(recovered.deviceKey == originalScope.deviceKey)
             #expect(recovered.generation == originalScope.generation)
@@ -2997,12 +3086,16 @@ struct RemoteSessionControllerTests {
     @Test("An unexpected command failure cancels an optional response wait")
     func unexpectedCommandFailureCancelsConveniences() async throws {
         let tv = try documentationTV(address: "192.0.2.90", reportedDeviceID: "synthetic-unexpected-tv")
-        let driver = OrderedCommandFixture(parkedPreflights: [], failCommands: true)
-        let session = RemoteSessionController(driver: driver, initialState: .connected(tv))
+        let clock = ManualRemoteSessionClock()
+        let now = ManualInputTime()
+        let driver = OrderedCommandFixture(parkedPreflights: [], failCommands: true, clock: clock)
+        let session = makeTestSession(
+            driver: driver, clock: clock, initialState: .connected(tv), commandNow: { now.read() })
         let request = Task { try await session.convenience(.apps, expectedDeviceKey: tv.stableDeviceKey) }
-        await waitUntil { await driver.catalogFrameSent }
+        trackTestTask(request)
+        try await driver.changes.wait { await driver.catalogFrameSent }
         await #expect(throws: OrderedCommandFixture.UnexpectedFailure.self) {
-            try await session.send(.select)
+            try await session.send(.select, activityStartedAt: now.read())
         }
         #expect(await session.state == .failed(.unexpected))
         await #expect(throws: CancellationError.self) { try await request.value }
@@ -3013,14 +3106,16 @@ struct RemoteSessionControllerTests {
     func voiceOverActivationSubmitsOneTap() async throws {
         let tv = try documentationTV(address: "192.0.2.85", reportedDeviceID: "synthetic-activation-tv")
         let driver = OrderedCommandFixture(parkedPreflights: [])
-        let session = RemoteSessionController(driver: driver, initialState: .connected(tv))
+        let now = ManualInputTime()
+        let session = makeTestSession(
+            driver: driver, initialState: .connected(tv), commandNow: { now.read() })
         let scope = try #require(session.writeScope)
         var feedback = RemoteRepeatFeedback()
         let hold = feedback.activation()
 
         #expect(hold == nil)
         #expect(session.submitInput(.down, scope: scope, lifetime: hold))
-        await waitUntil { await driver.commands.count == 1 }
+        try await driver.changes.wait { await driver.commands.count == 1 }
         #expect(await driver.commands == [.down])
         #expect(feedback.ticks == 0)
         await session.disconnect()
@@ -3032,32 +3127,34 @@ struct RemoteSessionControllerTests {
             address: "192.168.10.20", reportedDeviceID: "synthetic-tv-a", model: "TEST_MODEL_A")
         let clock = ManualRemoteSessionClock()
         let driver = SuspendedCommandRemoteSessionDriver(tv: tv)
-        let session = RemoteSessionController(
+        let writeEnqueued = TestStateSignal()
+        let session = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(
                 commandTimeout: .seconds(9),
                 reconnectDelays: [],
                 healthCheckInterval: .seconds(5)
-            )
-        )
+            ), onWriteEnqueued: { writeEnqueued.notify() })
         await session.connect(to: tv.address.rawValue)
         var starts = driver.commandStarts.makeAsyncIterator()
 
         let first = Task { try await session.send(.up) }
-        _ = await starts.next()
+        trackTestTask(first)
+        try #require(await starts.next() != nil)
         let second = Task { try await session.send(.down) }
-        await waitUntil { session.waitingWriteCount == 1 }
+        trackTestTask(second)
+        try await writeEnqueued.wait { session.waitingWriteCount == 1 }
         #expect(!(await clock.pendingSleeps.contains(.seconds(5))))
 
         await driver.completeCommand()
         try await first.value
-        _ = await starts.next()
+        try #require(await starts.next() != nil)
         #expect(!(await clock.pendingSleeps.contains(.seconds(5))))
 
         await driver.completeCommand()
         try await second.value
-        await waitUntil { await clock.pendingSleeps.contains(.seconds(5)) }
+        try await clock.changes.wait { await clock.pendingSleeps.contains(.seconds(5)) }
         await session.disconnect()
     }
 
@@ -3068,23 +3165,25 @@ struct RemoteSessionControllerTests {
         let clock = ManualRemoteSessionClock()
         let now = ManualInputTime()
         let driver = StubbornCommandRemoteSessionDriver(tv: tv)
-        let session = RemoteSessionController(
+        let writeEnqueued = TestStateSignal()
+        let session = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(
                 commandTimeout: .seconds(4),
                 reconnectDelays: []
             ),
-            commandNow: { now.read() }
-        )
+            commandNow: { now.read() }, onWriteEnqueued: { writeEnqueued.notify() })
         await session.connect(to: tv.address.rawValue)
         var starts = driver.commandStarts.makeAsyncIterator()
 
         let first = Task { try await session.send(.up, activityStartedAt: now.read()) }
-        _ = await starts.next()
+        trackTestTask(first)
+        try #require(await starts.next() != nil)
         let second = Task { try await session.send(.down, activityStartedAt: now.read()) }
-        await waitUntil { session.waitingWriteCount == 1 }
-        await resume(clock: clock, duration: .seconds(4))
+        trackTestTask(second)
+        try await writeEnqueued.wait { session.waitingWriteCount == 1 }
+        try await resume(clock: clock, duration: .seconds(4))
         await #expect(throws: RemoteSessionControllerError.timedOut(.send)) {
             try await first.value
         }
@@ -3095,11 +3194,12 @@ struct RemoteSessionControllerTests {
 
         await session.connect(to: tv.address.rawValue)
         let recoveredCommand = Task { try await session.send(.left, activityStartedAt: now.read()) }
-        await waitUntil { await clock.pendingSleeps.contains(.seconds(3)) }
+        trackTestTask(recoveredCommand)
+        try await clock.changes.wait { await clock.pendingSleeps.contains(.seconds(3)) }
         #expect(await driver.receivedCommands == [.up])
 
         await driver.completeCommand()
-        _ = await starts.next()
+        try #require(await starts.next() != nil)
         #expect(await driver.receivedCommands == [.up, .left])
         await driver.completeCommand()
         try await recoveredCommand.value
@@ -3111,7 +3211,7 @@ struct RemoteSessionControllerTests {
             address: "192.168.10.20", reportedDeviceID: "synthetic-tv-a", model: "TEST_MODEL_A")
         let clock = ManualRemoteSessionClock()
         let driver = SuspendedDisconnectRemoteSessionDriver(tv: tv)
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(
@@ -3124,13 +3224,14 @@ struct RemoteSessionControllerTests {
         let disconnect = Task {
             await session.disconnect()
         }
+        trackTestTask(disconnect)
         var starts = driver.disconnectStarts.makeAsyncIterator()
-        _ = await starts.next()
-        await resume(clock: clock, duration: .seconds(4))
+        try #require(await starts.next() != nil)
+        try await resume(clock: clock, duration: .seconds(4))
         await disconnect.value
 
         #expect(await session.state == .idle)
-        await waitUntil { await driver.cancelledDisconnectCount == 1 }
+        try await driver.changes.wait { await driver.cancelledDisconnectCount == 1 }
         #expect(await driver.cancelledDisconnectCount == 1)
     }
 
@@ -3140,7 +3241,7 @@ struct RemoteSessionControllerTests {
             address: "192.168.10.20", reportedDeviceID: "synthetic-tv-a", model: "TEST_MODEL_A")
         let clock = ManualRemoteSessionClock()
         let driver = SuspendedDisconnectRemoteSessionDriver(tv: tv, failsCommands: true)
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(
@@ -3151,15 +3252,16 @@ struct RemoteSessionControllerTests {
         await session.connect(to: tv.address.rawValue)
 
         let command = Task { try await session.send(.select) }
+        trackTestTask(command)
         var starts = driver.disconnectStarts.makeAsyncIterator()
-        _ = await starts.next()
+        try #require(await starts.next() != nil)
 
         #expect(await session.state == .reconnecting(attempt: 1))
-        await resume(clock: clock, duration: .seconds(4))
+        try await resume(clock: clock, duration: .seconds(4))
         await #expect(throws: SamsungConnectionError.notConnected) {
             try await command.value
         }
-        await waitUntil { await clock.pendingSleeps.contains(.seconds(2)) }
+        try await clock.changes.wait { await clock.pendingSleeps.contains(.seconds(2)) }
         await session.disconnect()
     }
 
@@ -3169,7 +3271,7 @@ struct RemoteSessionControllerTests {
             address: "192.168.10.20", reportedDeviceID: "synthetic-tv-a", model: "TEST_MODEL_A")
         let clock = ManualRemoteSessionClock()
         let driver = ControlledPairingRemovalDriver(tv: tv)
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(
@@ -3181,9 +3283,10 @@ struct RemoteSessionControllerTests {
         var disconnectStarts = driver.disconnectStarts.makeAsyncIterator()
 
         let reconnect = Task { await session.connect(to: tv.address.rawValue) }
-        _ = await disconnectStarts.next()
-        await resume(clock: clock, duration: .seconds(4))
-        await waitUntil { await clock.pendingSleeps.contains(.seconds(4)) }
+        trackTestTask(reconnect)
+        try #require(await disconnectStarts.next() != nil)
+        try await resume(clock: clock, duration: .seconds(4))
+        try await clock.changes.wait { await clock.pendingSleeps.contains(.seconds(4)) }
         #expect(await driver.callLog == ["connect", "disconnect-start"])
 
         await driver.completeDisconnect()
@@ -3201,7 +3304,7 @@ struct RemoteSessionControllerTests {
             address: "192.168.10.20", reportedDeviceID: "synthetic-tv-a", model: "TEST_MODEL_A")
         let clock = ManualRemoteSessionClock()
         let driver = ControlledPairingRemovalDriver(tv: tv)
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(
@@ -3213,15 +3316,15 @@ struct RemoteSessionControllerTests {
         var disconnectStarts = driver.disconnectStarts.makeAsyncIterator()
 
         await session.applicationDidEnterBackground()
-        _ = await disconnectStarts.next()
+        try #require(await disconnectStarts.next() != nil)
         await session.applicationWillEnterForeground()
-        await waitUntil { await session.state == .reconnecting(attempt: 1) }
-        await resume(clock: clock, duration: .seconds(4))
-        await waitUntil { await session.state == .failed(.timedOut(.disconnect)) }
+        try await waitForState(session, .reconnecting(attempt: 1))
+        try await resume(clock: clock, duration: .seconds(4))
+        try await waitForState(session, .failed(.timedOut(.disconnect)))
         await driver.completeDisconnect()
-        await waitUntil { await session.state == .reconnecting(attempt: 1) }
-        await resume(clock: clock, duration: .seconds(2))
-        await waitUntil { await session.state == .connected(tv) }
+        try await waitForState(session, .reconnecting(attempt: 1))
+        try await resume(clock: clock, duration: .seconds(2))
+        try await waitForState(session, .connected(tv))
         #expect(
             await driver.callLog == [
                 "connect", "disconnect-start", "disconnect-finish", "connect",
@@ -3236,7 +3339,7 @@ struct RemoteSessionControllerTests {
             address: "192.168.10.20", reportedDeviceID: "synthetic-tv-a", model: "TEST_MODEL_A")
         let clock = ManualRemoteSessionClock()
         let driver = SuspendedDisconnectRemoteSessionDriver(tv: tv)
-        let session = RemoteSessionController(
+        let session = makeTestSession(
             driver: driver,
             clock: clock,
             configuration: testConfiguration(
@@ -3248,15 +3351,15 @@ struct RemoteSessionControllerTests {
         var disconnectStarts = driver.disconnectStarts.makeAsyncIterator()
 
         await session.applicationDidEnterBackground()
-        _ = await disconnectStarts.next()
+        try #require(await disconnectStarts.next() != nil)
         await session.applicationWillEnterForeground()
-        await resume(clock: clock, duration: .seconds(4))
+        try await resume(clock: clock, duration: .seconds(4))
 
-        await waitUntil { await driver.cancelledDisconnectCount == 1 }
-        await waitUntil { await clock.pendingSleeps.contains(.seconds(2)) }
+        try await driver.changes.wait { await driver.cancelledDisconnectCount == 1 }
+        try await clock.changes.wait { await clock.pendingSleeps.contains(.seconds(2)) }
         #expect(await session.state == .reconnecting(attempt: 1))
-        await resume(clock: clock, duration: .seconds(2))
-        await waitUntil { await session.state == .connected(tv) }
+        try await resume(clock: clock, duration: .seconds(2))
+        try await waitForState(session, .connected(tv))
     }
 }
 
@@ -3287,12 +3390,13 @@ private enum PendingHealthCancellationAction: Equatable {
 }
 
 private actor LifecycleHandshakeFixture: RemoteSessionDriving {
+    nonisolated let changes = TestStateSignal()
     private let current: ConnectedTV
     private let stale: ConnectedTV
-    private var parkedHandshake: CheckedContinuation<Void, Never>?
-    private(set) var connectionCount = 0
-    private(set) var cancelledParkedHandshake = false
-    private(set) var didFinishParkedHandshake = false
+    private var parkedHandshake: ParkedTestContinuation<Void, Never>? { didSet { changes.notify() } }
+    private(set) var connectionCount = 0 { didSet { changes.notify() } }
+    private(set) var cancelledParkedHandshake = false { didSet { changes.notify() } }
+    private(set) var didFinishParkedHandshake = false { didSet { changes.notify() } }
 
     var isParked: Bool { parkedHandshake != nil }
 
@@ -3308,7 +3412,7 @@ private actor LifecycleHandshakeFixture: RemoteSessionDriving {
         connectionCount += 1
         guard connectionCount == 2 else { return current }
         await withTaskCancellationHandler {
-            await withCheckedContinuation { parkedHandshake = $0 }
+            await withParkedTestContinuation { parkedHandshake = $0 }
         } onCancel: {
             Task { await self.recordCancellation() }
         }
@@ -3332,23 +3436,26 @@ private struct SamsungPeerFixture {
     let liveness: TVPeerLiveness
     let ping: SamsungPingProbeHarness
 
-    init() {
+    init(now: ManualInputTime = ManualInputTime()) {
         let ping = SamsungPingProbeHarness()
+        DeterministicTestResources.onCancel { ping.complete(error: CancellationError()) }
         self.ping = ping
-        liveness = TVPeerLiveness { _ in try await SamsungPingProbe.run(ping.install) }
+        liveness = TVPeerLiveness(
+            now: { now.read() }, probe: { _ in try await SamsungPingProbe.run(ping.install) })
     }
 }
 
 private actor SamsungLivenessDriver: RemoteSessionDriving {
+    nonisolated let changes = TestStateSignal()
     private let tv: ConnectedTV
     private var sockets: [SamsungPeerFixture]
     private var activeSocket: SamsungPeerFixture?
     private let stallsObservation: Bool
     private let suspendedCommand: RemoteCommand?
-    private var pendingWrite: CheckedContinuation<Void, Error>?
+    private var pendingWrite: ParkedTestContinuation<Void, Error>? { didSet { changes.notify() } }
     private(set) var connectCallCount = 0
-    private(set) var observationCalls = 0
-    private(set) var expiredObservations = 0
+    private(set) var observationCalls = 0 { didSet { changes.notify() } }
+    private(set) var expiredObservations = 0 { didSet { changes.notify() } }
     private(set) var sentCommands: [RemoteCommand] = []
 
     init(
@@ -3376,13 +3483,9 @@ private actor SamsungLivenessDriver: RemoteSessionDriving {
     func sessionObservation() async throws -> TVSessionObservation? {
         observationCalls += 1
         guard stallsObservation else { return nil }
-        do {
-            try await Task.sleep(for: .seconds(60))
-        } catch {
-            expiredObservations += 1
-            throw error
-        }
-        return nil
+        await waitForTestCancellation()
+        expiredObservations += 1
+        throw CancellationError()
     }
 
     var hasSuspendedWrite: Bool { pendingWrite != nil }
@@ -3390,7 +3493,7 @@ private actor SamsungLivenessDriver: RemoteSessionDriving {
     func send(_ command: RemoteCommand) async throws {
         sentCommands.append(command)
         if command == suspendedCommand {
-            try await withCheckedThrowingContinuation { pendingWrite = $0 }
+            try await withParkedTestThrowingContinuation { pendingWrite = $0 }
         }
     }
 
@@ -3409,8 +3512,11 @@ private actor SamsungLivenessDriver: RemoteSessionDriving {
 }
 
 private actor SyntheticSamsungFrameReceiver {
+    nonisolated let changes = TestStateSignal()
     private var didReceiveFrame = false
-    private var eof: CheckedContinuation<URLSessionWebSocketTask.Message, Error>?
+    private var eof: ParkedTestContinuation<URLSessionWebSocketTask.Message, Error>? {
+        didSet { changes.notify() }
+    }
     var isWaitingForEOF: Bool { eof != nil }
 
     func receive() async throws -> URLSessionWebSocketTask.Message {
@@ -3418,7 +3524,7 @@ private actor SyntheticSamsungFrameReceiver {
             didReceiveFrame = true
             return .string(#"{"event":"synthetic.activity","data":{}}"#)
         }
-        return try await withCheckedThrowingContinuation { eof = $0 }
+        return try await withParkedTestThrowingContinuation { eof = $0 }
     }
 
     func finish() {
@@ -3428,11 +3534,12 @@ private actor SyntheticSamsungFrameReceiver {
 }
 
 private actor SuspendedHealthRemoteSessionDriver: RemoteSessionDriving {
+    nonisolated let changes = TestStateSignal()
     nonisolated let healthCheckStarts: AsyncStream<Void>
     private let healthCheckStartsContinuation: AsyncStream<Void>.Continuation
     private var televisions: [ConnectedTV]
-    private var healthContinuation: CheckedContinuation<Void, Error>?
-    private(set) var cancelledHealthCheckCount = 0
+    private var healthContinuation: ParkedTestContinuation<Void, Error>?
+    private(set) var cancelledHealthCheckCount = 0 { didSet { changes.notify() } }
     private(set) var sentCommands: [RemoteCommand] = []
 
     init(televisions: [ConnectedTV]) {
@@ -3450,8 +3557,8 @@ private actor SuspendedHealthRemoteSessionDriver: RemoteSessionDriving {
 
     func checkConnection() async throws {
         try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation {
-                (continuation: CheckedContinuation<Void, Error>) in
+            try await withParkedTestThrowingContinuation {
+                (continuation: ParkedTestContinuation<Void, Error>) in
                 if Task.isCancelled {
                     cancelledHealthCheckCount += 1
                     continuation.resume(throwing: CancellationError())
@@ -3481,17 +3588,18 @@ private actor SuspendedHealthRemoteSessionDriver: RemoteSessionDriving {
 }
 
 private actor MockRemoteSessionDriver: RemoteSessionDriving {
+    nonisolated let changes = TestStateSignal()
     private var outcomes: [MockConnectionOutcome]
     private let textSendError: SamsungConnectionError?
     private var healthFailures: [SamsungConnectionError]
-    private(set) var connectCallCount = 0
+    private(set) var connectCallCount = 0 { didSet { changes.notify() } }
     private(set) var activeConnectionCount = 0
     private(set) var maximumActiveConnectionCount = 0
     private(set) var forgottenAddresses: [String] = []
     private(set) var sentTextCharacterCounts: [Int] = []
     private(set) var presentedTargets: [TVConnectionTarget] = []
-    private(set) var healthCheckCallCount = 0
-    private(set) var activeSessionDisconnectCallCount = 0
+    private(set) var healthCheckCallCount = 0 { didSet { changes.notify() } }
+    private(set) var activeSessionDisconnectCallCount = 0 { didSet { changes.notify() } }
     private(set) var sentCommands: [RemoteCommand] = []
 
     init(
@@ -3592,7 +3700,7 @@ private actor SwitchingRemoteSessionDriver: RemoteSessionDriving {
     private let connectionStartsContinuation: AsyncStream<PrivateIPv4Address>.Continuation
     private let suspendedAddress: PrivateIPv4Address
     private let successfulTV: PairedSamsungTV
-    private var suspendedContinuations: [UUID: CheckedContinuation<Void, Error>] = [:]
+    private var suspendedContinuations: [UUID: ParkedTestContinuation<Void, Error>] = [:]
     private var activeConnectionCount = 0
     private(set) var maximumActiveConnectionCount = 0
     private(set) var cancelledConnectionCount = 0
@@ -3618,8 +3726,8 @@ private actor SwitchingRemoteSessionDriver: RemoteSessionDriving {
             let id = UUID()
             do {
                 try await withTaskCancellationHandler {
-                    try await withCheckedThrowingContinuation {
-                        (continuation: CheckedContinuation<Void, Error>) in
+                    try await withParkedTestThrowingContinuation {
+                        (continuation: ParkedTestContinuation<Void, Error>) in
                         suspendedContinuations[id] = continuation
                     }
                 } onCancel: { [weak self] in
@@ -3654,12 +3762,13 @@ private actor SwitchingRemoteSessionDriver: RemoteSessionDriving {
 }
 
 private actor SuspendedRemoteSessionDriver: RemoteSessionDriving {
+    nonisolated let changes = TestStateSignal()
     nonisolated let connectionStarts: AsyncStream<Void>
     private let connectionStartsContinuation: AsyncStream<Void>.Continuation
-    private var continuations: [UUID: CheckedContinuation<Void, Error>] = [:]
+    private var continuations: [UUID: ParkedTestContinuation<Void, Error>] = [:]
     private let announcesPairing: Bool
     private(set) var cancelledConnectionCount = 0
-    private(set) var connectionStartCount = 0
+    private(set) var connectionStartCount = 0 { didSet { changes.notify() } }
 
     init(announcesPairing: Bool = false) {
         self.announcesPairing = announcesPairing
@@ -3678,7 +3787,8 @@ private actor SuspendedRemoteSessionDriver: RemoteSessionDriving {
         }
         let id = UUID()
         try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            try await withParkedTestThrowingContinuation {
+                (continuation: ParkedTestContinuation<Void, Error>) in
                 continuations[id] = continuation
                 connectionStartsContinuation.yield()
             }
@@ -3757,7 +3867,7 @@ private actor SuspendedForgetRemoteSessionDriver: RemoteSessionDriving {
     nonisolated let forgetStarts: AsyncStream<Void>
     private let forgetStartsContinuation: AsyncStream<Void>.Continuation
     private let tv: PairedSamsungTV
-    private var forgetContinuation: CheckedContinuation<Void, Error>?
+    private var forgetContinuation: ParkedTestContinuation<Void, Error>?
     private(set) var connectCallCount = 0
     private(set) var cancelledForgetCount = 0
     private(set) var callLog: [String] = []
@@ -3782,10 +3892,10 @@ private actor SuspendedForgetRemoteSessionDriver: RemoteSessionDriving {
 
     func forget(addressText: String) async throws {
         callLog.append("forget-start")
-        forgetStartsContinuation.yield()
         try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
+            try await withParkedTestThrowingContinuation { continuation in
                 forgetContinuation = continuation
+                forgetStartsContinuation.yield()
             }
         } onCancel: { [weak self] in
             Task {
@@ -3819,17 +3929,18 @@ private actor SuspendedForgetRemoteSessionDriver: RemoteSessionDriving {
 }
 
 private actor ControlledPairingRemovalDriver: RemoteSessionDriving {
+    nonisolated let changes = TestStateSignal()
     nonisolated let disconnectStarts: AsyncStream<Void>
     nonisolated let forgetStarts: AsyncStream<Void>
     private let disconnectStartsContinuation: AsyncStream<Void>.Continuation
     private let forgetStartsContinuation: AsyncStream<Void>.Continuation
     private let tv: PairedSamsungTV
-    private var disconnectContinuation: CheckedContinuation<Void, Never>?
-    private var forgetContinuation: CheckedContinuation<Void, Never>?
+    private var disconnectContinuation: ParkedTestContinuation<Void, Never>?
+    private var forgetContinuation: ParkedTestContinuation<Void, Never>?
     private var shouldSuspendDisconnect = true
     private var hasConnected = false
-    private(set) var callLog: [String] = []
-    private(set) var disconnectInvocationCount = 0
+    private(set) var callLog: [String] = [] { didSet { changes.notify() } }
+    private(set) var disconnectInvocationCount = 0 { didSet { changes.notify() } }
 
     init(tv: PairedSamsungTV) {
         self.tv = tv
@@ -3850,9 +3961,9 @@ private actor ControlledPairingRemovalDriver: RemoteSessionDriving {
 
     func forget(addressText: String) async throws {
         callLog.append("forget-start")
-        forgetStartsContinuation.yield()
-        await withCheckedContinuation { continuation in
+        await withParkedTestContinuation { continuation in
             forgetContinuation = continuation
+            forgetStartsContinuation.yield()
         }
         callLog.append("forget-finish")
     }
@@ -3864,9 +3975,9 @@ private actor ControlledPairingRemovalDriver: RemoteSessionDriving {
         callLog.append("disconnect-start")
         if shouldSuspendDisconnect {
             shouldSuspendDisconnect = false
-            disconnectStartsContinuation.yield()
-            await withCheckedContinuation { continuation in
+            await withParkedTestContinuation { continuation in
                 disconnectContinuation = continuation
+                disconnectStartsContinuation.yield()
             }
         }
         callLog.append("disconnect-finish")
@@ -3887,8 +3998,9 @@ private actor SuspendedTextRemoteSessionDriver: RemoteSessionDriving {
     nonisolated let textStarts: AsyncStream<Void>
     private let textStartsContinuation: AsyncStream<Void>.Continuation
     private let tv: PairedSamsungTV
-    private var textContinuation: CheckedContinuation<Void, Error>?
-    private(set) var cancelledTextCount = 0
+    private var textContinuation: ParkedTestContinuation<Void, Error>?
+    nonisolated let changes = TestStateSignal()
+    private(set) var cancelledTextCount = 0 { didSet { changes.notify() } }
 
     init(tv: PairedSamsungTV) {
         self.tv = tv
@@ -3905,10 +4017,10 @@ private actor SuspendedTextRemoteSessionDriver: RemoteSessionDriving {
     func send(_ command: RemoteCommand) async throws {}
 
     func sendText(_ input: RemoteTextInput) async throws {
-        textStartsContinuation.yield()
         try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
+            try await withParkedTestThrowingContinuation { continuation in
                 textContinuation = continuation
+                textStartsContinuation.yield()
             }
         } onCancel: { [weak self] in
             Task {
@@ -3935,8 +4047,9 @@ private actor SuspendedCommandRemoteSessionDriver: RemoteSessionDriving {
     private let commandStartsContinuation: AsyncStream<Void>.Continuation
     private let tv: PairedSamsungTV
     private let replacement: PairedSamsungTV?
-    private var commandContinuations: [UUID: CheckedContinuation<Void, Error>] = [:]
-    private(set) var cancelledCommandCount = 0
+    private var commandContinuations: [UUID: ParkedTestContinuation<Void, Error>] = [:]
+    nonisolated let changes = TestStateSignal()
+    private(set) var cancelledCommandCount = 0 { didSet { changes.notify() } }
     private(set) var receivedCommands: [RemoteCommand] = []
 
     init(tv: PairedSamsungTV, replacement: PairedSamsungTV? = nil) {
@@ -3960,7 +4073,8 @@ private actor SuspendedCommandRemoteSessionDriver: RemoteSessionDriving {
         receivedCommands.append(command)
         commandStartsContinuation.yield()
         try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            try await withParkedTestThrowingContinuation {
+                (continuation: ParkedTestContinuation<Void, Error>) in
                 commandContinuations[id] = continuation
             }
         } onCancel: { [weak self] in
@@ -3998,28 +4112,37 @@ private final class ManualInputTime: @unchecked Sendable {
 }
 
 private actor OrderedCommandFixture: RemoteSessionDriving {
+    nonisolated let changes = TestStateSignal()
     struct UnexpectedFailure: Error {}
 
-    let catalog = SamsungAppListQuery()
+    let catalog: SamsungAppListQuery
     private let parkedPreflights: Set<Int>
     private let failCommands: Bool
-    private var preflight: CheckedContinuation<Void, Never>?
-    private(set) var preflightCount = 0
+    private var preflight: ParkedTestContinuation<Void, Never>? { didSet { changes.notify() } }
+    private(set) var preflightCount = 0 { didSet { changes.notify() } }
     private(set) var disconnectCount = 0
-    private(set) var catalogFrameSent = false
-    private(set) var commands: [RemoteCommand] = []
+    private(set) var catalogFrameSent = false { didSet { changes.notify() } }
+    private(set) var commands: [RemoteCommand] = [] { didSet { changes.notify() } }
 
-    init(parkedPreflights: Set<Int> = [1], failCommands: Bool = false) {
+    init(
+        parkedPreflights: Set<Int> = [1], failCommands: Bool = false,
+        clock: any RemoteSessionClock = ManualRemoteSessionClock()
+    ) {
+        catalog = SamsungAppListQuery(clock: clock)
         self.parkedPreflights = parkedPreflights
         self.failCommands = failCommands
     }
 
     var hasParkedPreflight: Bool { preflight != nil }
 
+    func isPreflightParked(number: Int) -> Bool {
+        preflightCount == number && preflight != nil
+    }
+
     func cancellationInvalidatesConnection() async -> Bool {
         preflightCount += 1
         if parkedPreflights.contains(preflightCount) {
-            await withCheckedContinuation { preflight = $0 }
+            await withParkedTestContinuation { preflight = $0 }
         }
         return false
     }
@@ -4069,15 +4192,17 @@ private actor OrderedCommandFixture: RemoteSessionDriving {
 private actor SamsungSocketSessionFixture: RemoteSessionDriving {
     let socket: SamsungSocketProbe
     private let transport: SamsungCommandTransport
+    private let clock: any RemoteSessionClock
     private let tv: ConnectedTV
     private let availableApp: TVAppShortcut?
     private let catalogReply: TVAppShortcut?
 
     init(
-        tv: ConnectedTV, parkedFrame: String, availableApp: TVAppShortcut? = nil,
-        catalogReply: TVAppShortcut? = nil
+        tv: ConnectedTV, parkedFrame: String, clock: any RemoteSessionClock,
+        availableApp: TVAppShortcut? = nil, catalogReply: TVAppShortcut? = nil
     ) {
         self.tv = tv
+        self.clock = clock
         self.availableApp = availableApp
         self.catalogReply = catalogReply
         let probe = SamsungSocketProbe(parkedFrame: parkedFrame)
@@ -4090,7 +4215,7 @@ private actor SamsungSocketSessionFixture: RemoteSessionDriving {
     {
         let session = URLSession(configuration: .ephemeral)
         let url = URL(string: "wss://192.0.2.89:8002/synthetic")!
-        let query = SamsungAppListQuery()
+        let query = SamsungAppListQuery(clock: clock)
         if let catalogReply {
             await socket.setCatalogReply { await query.receive(.success([catalogReply])) }
         }
@@ -4123,10 +4248,11 @@ private actor SamsungSocketSessionFixture: RemoteSessionDriving {
 }
 
 private actor SamsungSocketProbe {
+    nonisolated let changes = TestStateSignal()
     private let parkedFrame: String
     private var catalogReply: (@Sendable () async -> Void)?
-    private var pending: CheckedContinuation<Void, Never>?
-    private(set) var frames: [String] = []
+    private var pending: ParkedTestContinuation<Void, Never>? { didSet { changes.notify() } }
+    private(set) var frames: [String] = [] { didSet { changes.notify() } }
     var hasParkedWrite: Bool { pending != nil }
 
     init(parkedFrame: String) { self.parkedFrame = parkedFrame }
@@ -4144,7 +4270,7 @@ private actor SamsungSocketProbe {
         if frameName == "ed.installedApp.get" { await catalogReply?() }
         if frameName == parkedFrame {
             // Simulates a socket operation whose callback can outlive explicit teardown.
-            await withCheckedContinuation { pending = $0 }
+            await withParkedTestContinuation { pending = $0 }
         }
     }
 
@@ -4159,7 +4285,7 @@ private actor StubbornCommandRemoteSessionDriver: RemoteSessionDriving {
     nonisolated let commandStarts: AsyncStream<Void>
     private let commandStartsContinuation: AsyncStream<Void>.Continuation
     private let tv: PairedSamsungTV
-    private var commandContinuations: [CheckedContinuation<Void, Never>] = []
+    private var commandContinuations: [ParkedTestContinuation<Void, Never>] = []
     private(set) var receivedCommands: [RemoteCommand] = []
 
     init(tv: PairedSamsungTV) {
@@ -4178,9 +4304,9 @@ private actor StubbornCommandRemoteSessionDriver: RemoteSessionDriving {
 
     func send(_ command: RemoteCommand) async throws {
         receivedCommands.append(command)
-        commandStartsContinuation.yield()
-        await withCheckedContinuation { continuation in
+        await withParkedTestContinuation { continuation in
             commandContinuations.append(continuation)
+            commandStartsContinuation.yield()
         }
     }
 
@@ -4195,13 +4321,14 @@ private actor StubbornCommandRemoteSessionDriver: RemoteSessionDriving {
 }
 
 private actor SuspendedDisconnectRemoteSessionDriver: RemoteSessionDriving {
+    nonisolated let changes = TestStateSignal()
     nonisolated let disconnectStarts: AsyncStream<Void>
     private let disconnectStartsContinuation: AsyncStream<Void>.Continuation
     private let tv: PairedSamsungTV
     private let failsCommands: Bool
     private var hasConnected = false
-    private var disconnectContinuations: [UUID: CheckedContinuation<Void, Never>] = [:]
-    private(set) var cancelledDisconnectCount = 0
+    private var disconnectContinuations: [UUID: ParkedTestContinuation<Void, Never>] = [:]
+    private(set) var cancelledDisconnectCount = 0 { didSet { changes.notify() } }
 
     init(tv: PairedSamsungTV, failsCommands: Bool = false) {
         self.tv = tv
@@ -4232,10 +4359,10 @@ private actor SuspendedDisconnectRemoteSessionDriver: RemoteSessionDriving {
         hasConnected = false
         let id = UUID()
         let owner = self
-        disconnectStartsContinuation.yield()
         await withTaskCancellationHandler {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            await withParkedTestContinuation { continuation in
                 disconnectContinuations[id] = continuation
+                disconnectStartsContinuation.yield()
             }
         } onCancel: {
             Task {
@@ -4254,7 +4381,7 @@ private actor SuspendedDisconnectRemoteSessionDriver: RemoteSessionDriving {
 private actor ControlledStateProjectionGate {
     nonisolated let connectedProjections: AsyncStream<Void>
     private let connectedProjectionsContinuation: AsyncStream<Void>.Continuation
-    private var connectedProjectionContinuation: CheckedContinuation<Void, Never>?
+    private var connectedProjectionContinuation: ParkedTestContinuation<Void, Never>?
 
     init() {
         (connectedProjections, connectedProjectionsContinuation) = AsyncStream.makeStream()
@@ -4262,9 +4389,9 @@ private actor ControlledStateProjectionGate {
 
     func waitBeforeProjection(of state: RemoteSessionState) async {
         guard case .connected = state else { return }
-        connectedProjectionsContinuation.yield()
-        await withCheckedContinuation { continuation in
+        await withParkedTestContinuation { continuation in
             connectedProjectionContinuation = continuation
+            connectedProjectionsContinuation.yield()
         }
     }
 
@@ -4274,24 +4401,23 @@ private actor ControlledStateProjectionGate {
     }
 }
 
-private actor ManualRemoteSessionClock: RemoteSessionClock {
+actor ManualRemoteSessionClock: RemoteSessionClock {
+    nonisolated let changes = TestStateSignal()
+
     private struct Sleeper {
         let id: UUID
         let duration: Duration
-        let continuation: CheckedContinuation<Void, Error>
+        let continuation: ParkedTestContinuation<Void, Error>
         let cancellation: ManualClockCancellationFlag
     }
 
-    private var sleepers: [Sleeper] = []
+    private var sleepers: [Sleeper] = [] { didSet { changes.notify() } }
     private let beforeCancellationCleanup: @Sendable () async -> Void
-    private let onSleepRegistered: @Sendable (Duration) -> Void
 
     init(
-        onSleepRegistered: @escaping @Sendable (Duration) -> Void = { _ in },
         beforeCancellationCleanup: @escaping @Sendable () async -> Void = {}
     ) {
         self.beforeCancellationCleanup = beforeCancellationCleanup
-        self.onSleepRegistered = onSleepRegistered
     }
 
     var pendingSleeps: [Duration] {
@@ -4302,8 +4428,10 @@ private actor ManualRemoteSessionClock: RemoteSessionClock {
         let id = UUID()
         let cancellation = ManualClockCancellationFlag()
         let beforeCancellationCleanup = beforeCancellationCleanup
+        let changes = changes
         try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            try await withParkedTestThrowingContinuation {
+                (continuation: ParkedTestContinuation<Void, Error>) in
                 if Task.isCancelled || cancellation.isCancelled {
                     continuation.resume(throwing: CancellationError())
                 } else {
@@ -4311,13 +4439,13 @@ private actor ManualRemoteSessionClock: RemoteSessionClock {
                         Sleeper(
                             id: id, duration: duration, continuation: continuation,
                             cancellation: cancellation))
-                    onSleepRegistered(duration)
                 }
             }
         } onCancel: { [weak self] in
             // A cancellation-handler Task can be queued behind a test's next
             // clock advance. Hide the cancelled deadline synchronously first.
             cancellation.cancel()
+            changes.notify()
             Task {
                 await beforeCancellationCleanup()
                 await self?.cancel(id)
@@ -4362,11 +4490,11 @@ private final class ManualClockCancellationFlag: @unchecked Sendable {
 
 private actor ManualClockCleanupBarrier {
     private var isReleased = false
-    private var continuation: CheckedContinuation<Void, Never>?
+    private var continuation: ParkedTestContinuation<Void, Never>?
 
     func wait() async {
         guard !isReleased else { return }
-        await withCheckedContinuation { continuation = $0 }
+        await withParkedTestContinuation { continuation = $0 }
     }
 
     func release() {
@@ -4428,22 +4556,35 @@ private func testConfiguration(
     )
 }
 
-private func resume(clock: ManualRemoteSessionClock, duration: Duration) async {
-    await waitUntil { await clock.pendingSleeps.contains(duration) }
-    #expect(await clock.resumeFirst(matching: duration))
+private func resume(clock: ManualRemoteSessionClock, duration: Duration) async throws {
+    try await clock.changes.wait { await clock.resumeFirst(matching: duration) }
 }
 
-private func waitUntil(
-    _ condition: @escaping @Sendable () async -> Bool,
-    sourceLocation: SourceLocation = #_sourceLocation
-) async {
-    let clock = ContinuousClock()
-    let deadline = clock.now.advanced(by: .seconds(2))
-    while clock.now < deadline {
-        if await condition() { return }
-        await Task.yield()
+private func waitForState(_ session: RemoteSessionController, _ expected: RemoteSessionState) async throws {
+    for await state in await session.states() {
+        try Task.checkCancellation()
+        if state == expected { return }
     }
-    Issue.record("Timed out waiting for deterministic test state.", sourceLocation: sourceLocation)
+    throw CancellationError()
+}
+
+extension SamsungPingProbeHarness {
+    fileprivate func waitForCallback() async throws {
+        if hasPendingCallback { return }
+        for await _ in callbackInstalled {
+            try Task.checkCancellation()
+            if hasPendingCallback { return }
+        }
+        throw CancellationError()
+    }
+}
+
+private func waitForWriteScope(_ session: RemoteSessionController) async throws {
+    for await update in await session.stateUpdates() {
+        try Task.checkCancellation()
+        if update.writeScope != nil { return }
+    }
+    throw CancellationError()
 }
 
 private actor RejectingSonyPairingContextFixture: RemoteSessionDriving {
@@ -4492,4 +4633,20 @@ private actor ObservedPowerFixture: RemoteSessionDriving {
     }
     func forget(addressText: String) {}
     func disconnect() async { await broadcaster.reset() }
+}
+
+private func makeTestSession(
+    driver: any RemoteSessionDriving,
+    clock: any RemoteSessionClock = ManualRemoteSessionClock(),
+    configuration: RemoteSessionConfiguration = .production,
+    initialState: RemoteSessionState = .idle,
+    commandNow: (@Sendable () -> ContinuousClock.Instant)? = nil,
+    onWriteEnqueued: (@Sendable () -> Void)? = nil
+) -> RemoteSessionController {
+    let fixedInputTime = ContinuousClock.now
+    let session = RemoteSessionController(
+        driver: driver, clock: clock, configuration: configuration, initialState: initialState,
+        commandNow: commandNow ?? { fixedInputTime }, onWriteEnqueued: onWriteEnqueued)
+    DeterministicTestResources.onDisconnect { await session.disconnect() }
+    return session
 }

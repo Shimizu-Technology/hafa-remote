@@ -366,7 +366,9 @@ struct RemoteConvenienceTests {
         let rebound = TVConnectionTarget(
             brand: .samsung, reportedDeviceID: "synthetic-alias", address: address, controlPort: 8002,
             expectedSavedDeviceID: "synthetic-a")
-        let result = try await store.connectAndWait(to: rebound, timeout: .seconds(1))
+        // Success returns as soon as the session connects; the bound only matters on a slow runner,
+        // where the suite's parallel tests can delay this connection past one second.
+        let result = try await store.connectAndWait(to: rebound, timeout: .seconds(10))
         #expect(result.stableDeviceKey == "samsung:synthetic-a")
         await store.connect(to: try target("synthetic-b"))
         do {

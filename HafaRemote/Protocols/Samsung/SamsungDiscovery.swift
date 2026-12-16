@@ -126,6 +126,7 @@ final class TVDiscoveryStore {
 
     @ObservationIgnored private let backend: any TVDiscoveryBackend
     @ObservationIgnored private let searchDuration: Duration
+    @ObservationIgnored private let clock: any RemoteSessionClock
     @ObservationIgnored private var timeoutTask: Task<Void, Never>?
     @ObservationIgnored private var scanGeneration = UUID()
     @ObservationIgnored private var identityWaiters: [UUID: IdentityWaiter] = [:]
@@ -135,10 +136,12 @@ final class TVDiscoveryStore {
 
     init(
         backend: (any TVDiscoveryBackend)? = nil,
-        searchDuration: Duration = .seconds(12)
+        searchDuration: Duration = .seconds(12),
+        clock: any RemoteSessionClock = ContinuousRemoteSessionClock()
     ) {
         self.backend = backend ?? Self.defaultBackend()
         self.searchDuration = searchDuration
+        self.clock = clock
     }
 
     private static func defaultBackend() -> any TVDiscoveryBackend {
@@ -164,9 +167,9 @@ final class TVDiscoveryStore {
         state = .searching
         let generation = scanGeneration
 
-        timeoutTask = Task { [weak self, searchDuration] in
+        timeoutTask = Task { [weak self, searchDuration, clock] in
             do {
-                try await Task.sleep(for: searchDuration)
+                try await clock.sleep(for: searchDuration)
             } catch {
                 return
             }
