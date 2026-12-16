@@ -24,6 +24,7 @@ The competitive position stays the same: no ad, account, subscription or cloud h
 | HR-065 | More Controls: phone-order number pad, section-scoped loading, favorite apps first (kept off the main remote so it stays one screen) | Opus, Gemini |
 | HR-066 | TV-reported timeout and refusal get their own recovery; power-on waits for screen power where the TV reports it; late retry after reconnect attempts run out | Codex |
 | HR-067 | Internal: Sony protocol liveness and Vizio authenticated readiness | Codex |
+| HR-068 | Prepare internal TestFlight build 1.0 (13) for household testing, then deliver it from the merged source | [December 16 authorization and release steps](docs/HR-068-INTERNAL-TESTFLIGHT.md) |
 
 **Decisions for Leon, not scheduled:** an opt-in Lock Screen / Dynamic Island mini-remote and interactive Control Center controls (both outside the version-one PRD), Shortcuts intents, broadcast Wake-on-LAN or SSDP discovery (each needs Apple's multicast entitlement and hardware evidence), and Press/Release holds across models. Taking over the iPhone's volume buttons is ruled out: App Review Guideline 2.5.9 forbids changing standard switch behavior.
 

@@ -4,7 +4,7 @@
 
 - Version: `1.0`; app and embedded control extension share the reviewed build number.
 - Public candidate: `12`, selected on November 1, 2026 after an authenticated build inventory showed only 1–11. It follows App Review's October 30 rejection of `9` (Guidelines 5.2.1 and 2.1). Build `9` stays in the record as the rejected submission. `10` and `11` are Internal Only.
-- Internal three-brand testing remains at `11` until a new internal delivery is requested.
+- Internal three-brand candidate: `13`, prepared for household testing. Delivery is tracked in [HR-068](../../docs/HR-068-INTERNAL-TESTFLIGHT.md).
 - App Store Connect Apple ID: `6808899369`; SKU: `hafa-remote-ios`.
 - App bundle ID: `com.shimizutechnology.hafaremote`; control extension: `com.shimizutechnology.hafaremote.controls`.
 - Apple team: `4T358A5S74`; minimum OS: iOS 18.4; iPhone only.
