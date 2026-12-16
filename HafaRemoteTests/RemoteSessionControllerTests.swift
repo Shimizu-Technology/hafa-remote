@@ -1791,6 +1791,9 @@ struct RemoteSessionControllerTests {
         }
         try await resume(clock: clock, duration: .seconds(5))
         try await driver.changes.wait { await driver.healthCheckCallCount == 2 }
+        // The command reset suspicion, so the second failure registers a fresh one-second retry
+        // instead of starting connection recovery.
+        try await clock.changes.wait { await clock.pendingSleeps.contains(.seconds(1)) }
 
         #expect(await session.state == .connected(tv))
         #expect(await driver.sentCommands == [.select])

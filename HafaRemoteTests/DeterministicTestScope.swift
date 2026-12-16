@@ -57,10 +57,13 @@ private func runTestBody(
                     try await Task.sleep(for: timeout)
                     return false
                 }
-                defer { group.cancelAll() }
+                // Every exit, including cancellation of the whole run, releases parked fixtures
+                // before the group joins the body, so the join can never wait on one.
+                defer {
+                    resources.releaseParked()
+                    group.cancelAll()
+                }
                 guard let finished = try await group.next(), !finished else { return }
-                // Release parked fixtures so the cancelled body can unwind inside this group.
-                resources.releaseParked()
                 throw DeterministicTestTimeout(phase: phase, timeout: timeout)
             }
         }
@@ -96,7 +99,9 @@ private func runTestPhase(
         watchdog.cancel()
         body.cancel()
     }
-    return await results.first { _ in true } ?? .failure(CancellationError())
+    // The wait runs in its own task so a cancelled run still gives cleanup its full bound.
+    let outcome = await Task { await results.first { _ in true } }.value
+    return outcome ?? .failure(CancellationError())
 }
 
 private struct DeterministicTestTimeout: Error, CustomStringConvertible {
@@ -270,9 +275,12 @@ private struct DeterministicTestScopeTests {
         var starts = started.makeAsyncIterator()
         try #require(await starts.next() != nil)
 
+        // Registered after the parked continuation, so it runs after that continuation's release.
+        let released = ReleaseFlag()
+        DeterministicTestResources.onCancel { released.set() }
         let (disconnected, didDisconnect) = AsyncStream<Bool>.makeStream()
         DeterministicTestResources.onDisconnect {
-            didDisconnect.yield(task.isCancelled)
+            didDisconnect.yield(task.isCancelled && released.isSet)
         }
         await resources.cleanUp()
 
@@ -280,4 +288,11 @@ private struct DeterministicTestScopeTests {
         var disconnects = disconnected.makeAsyncIterator()
         #expect(await disconnects.next() == true)
     }
+}
+
+private final class ReleaseFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var isSet: Bool { lock.withLock { value } }
+    func set() { lock.withLock { value = true } }
 }
