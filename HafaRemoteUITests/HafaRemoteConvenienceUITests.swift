@@ -87,14 +87,14 @@ final class HafaRemoteConvenienceUITests: XCTestCase {
         let app = launch(extra: ["-convenience-slow-apps"])
         openMore(app)
         assertTrace("request:apps", in: app)
-        XCTAssertTrue(app.staticTexts["Loading apps…"].waitForExistence(timeout: 3))
         let channelUp = app.buttons["convenience-channelUp"]
         reveal(channelUp, in: app)
         XCTAssertTrue(channelUp.isEnabled)
-        let pressed = Date()
+        // The fixture holds the list until it sees Channel Up, so the list is still loading here
+        // (its row may be scrolled out of the lazy list). A key that waited behind the list would
+        // never arrive, and this trace would time out.
         channelUp.tap()
         assertTrace("command:channelUp", in: app)
-        XCTAssertLessThan(Date().timeIntervalSince(pressed), 2.5, "The key waited behind the app list")
         // The list finishes later and the screen never shows the disconnected notice.
         let video = app.buttons["availableApp-Synthetic Video"]
         reveal(video, in: app)
