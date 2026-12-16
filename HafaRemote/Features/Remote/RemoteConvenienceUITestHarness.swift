@@ -124,6 +124,9 @@
                     Text(probe.lastEvent).font(.caption2).opacity(0.01)
                         .accessibilityIdentifier("convenienceFixtureTrace")
                         .allowsHitTesting(false)
+                    Text(probe.catalogSafetyExpired ? "expired" : "held").font(.caption2).opacity(0.01)
+                        .accessibilityIdentifier("convenienceCatalogSafety")
+                        .allowsHitTesting(false)
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -161,6 +164,8 @@
     @MainActor @Observable final class ConvenienceUIProbe {
         var lastEvent = "none"
         var admittedRepeats: Set<String> = []
+        /// Set if the slow app list was released by its safety limit instead of by Channel Up.
+        var catalogSafetyExpired = false
     }
 
     actor ConvenienceUIFixtureDriver: RemoteSessionDriving {
@@ -169,7 +174,7 @@
         let probe: ConvenienceUIProbe
         private var television: ConnectedTV
         private let tracesHolds: Bool
-        /// Holds the app list until Channel Up arrives (or a 15 s safety limit), so a key that
+        /// Holds the app list until Channel Up arrives (or a 60 s safety limit), so a key that
         /// waits behind the list can never be observed and the test fails instead of passing.
         private let slowCatalog: Bool
         private var catalogGate: CheckedContinuation<Void, Never>?
@@ -236,8 +241,8 @@
 
         private func holdCatalogUntilChannelUp() async {
             let safety = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(15))
-                await self?.releaseCatalog()
+                guard (try? await Task.sleep(for: .seconds(60))) != nil else { return }
+                await self?.expireCatalogSafety()
             }
             await withTaskCancellationHandler {
                 await withCheckedContinuation { catalogGate = $0 }
@@ -245,6 +250,12 @@
                 Task { await self.releaseCatalog() }
             }
             safety.cancel()
+        }
+
+        private func expireCatalogSafety() async {
+            guard catalogGate != nil else { return }
+            await MainActor.run { probe.catalogSafetyExpired = true }
+            releaseCatalog()
         }
 
         private func releaseCatalog() {

@@ -95,6 +95,8 @@ final class HafaRemoteConvenienceUITests: XCTestCase {
         // never arrive, and this trace would time out.
         channelUp.tap()
         assertTrace("command:channelUp", in: app)
+        // Channel Up, not the fixture's safety limit, released the list.
+        XCTAssertEqual(app.staticTexts["convenienceCatalogSafety"].label, "held")
         // The list finishes later and the screen never shows the disconnected notice.
         let video = app.buttons["availableApp-Synthetic Video"]
         reveal(video, in: app)
